@@ -33,6 +33,7 @@ import {
   fetchLiveEarthEvents,
   fetchLiveEarthquakes,
   fetchLiveGeoSatImage,
+  fetchLiveGeoSatVisibleImage,
   fetchLivePrecipTexture,
   fetchLiveSatellites,
   fetchLiveSpaceWeather,
@@ -813,11 +814,12 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
       },
     });
 
-    const [cloudRes, precipRes, geoImgRes, gibsCapRes, swRes, eventsRes, satRes, quakeRes] =
+    const [cloudRes, precipRes, geoImgRes, geoVisRes, gibsCapRes, swRes, eventsRes, satRes, quakeRes] =
       await Promise.allSettled([
         fetchLiveCloudTexture(force),
         fetchLivePrecipTexture(force),
         fetchLiveGeoSatImage(force),
+        fetchLiveGeoSatVisibleImage(force),
         fetchGibsLatestTimestamps(force),
         fetchLiveSpaceWeather(),
         fetchLiveEarthEvents(),
@@ -829,12 +831,13 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
     const cloudTex = cloudGrid?.tex ?? null;
     const precipTex = precipRes.status === 'fulfilled' ? precipRes.value : null;
     const geoImg = geoImgRes.status === 'fulfilled' ? geoImgRes.value : null;
+    const geoVisImg = geoVisRes.status === 'fulfilled' ? geoVisRes.value : null;
     const gibsTimes =
       gibsCapRes.status === 'fulfilled'
         ? gibsCapRes.value
         : { geoSatTime: null, precipTime: null };
     const geoBuilt = geoImg
-      ? buildGeoSatTexturesFromImage(geoImg, cloudGrid?.coverGrid128x64 ?? null)
+      ? buildGeoSatTexturesFromImage(geoImg, cloudGrid?.coverGrid128x64 ?? null, geoVisImg)
       : null;
     const sw =
       swRes.status === 'fulfilled'

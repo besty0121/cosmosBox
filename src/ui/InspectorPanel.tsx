@@ -771,7 +771,7 @@ export function InspectorPanel() {
                               {
                                 id: 'geo_sat',
                                 label: '向日葵/GOES',
-                                tip: 'NASA GIBS 向日葵9号+GOES-West/East 实拍云图 + ECMWF 补盲',
+                                tip: 'NASA GIBS 向日葵9号+GOES-West/East 白昼 1km 可见光 + 夜间 Band 13 红外实拍融合 · 欧非高纬 ECMWF 补盲',
                               },
                               {
                                 id: 'geo_sat_ir',
@@ -800,7 +800,7 @@ export function InspectorPanel() {
                           {liveEarthConfig.cloudSource === 'ecmwf' &&
                             '全球 10° 三层模型云量 · 延迟最低，欧非与极区全覆盖'}
                           {liveEarthConfig.cloudSource === 'geo_sat' &&
-                            '亚太/美洲静止卫星边缘羽化实拍 · 欧非高纬 ECMWF 补盲'}
+                            '向日葵/GOES 白昼可见光 + 夜间红外实拍融合 · 欧非高纬 ECMWF 补盲'}
                           {liveEarthConfig.cloudSource === 'geo_sat_ir' &&
                             'Band 13 红外亮温伪彩 · 蓝青黄红高亮深对流与台风眼区'}
                         </div>
