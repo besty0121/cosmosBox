@@ -1,0 +1,1013 @@
+import * as THREE from 'three';
+import {
+  EarthWeatherProbe,
+  LiveEarthEvent,
+  LiveEarthEventCategory,
+  LiveEarthTelemetry,
+  LiveEarthVisualConfig,
+} from '../types/cosmos';
+
+export const DEFAULT_LIVE_EARTH_CONFIG: LiveEarthVisualConfig = {
+  active: false,
+  utcSync: true,
+  cloudSource: 'ecmwf',
+  showPrecipRadar: false,
+  showEvents: true,
+  lightningEnabled: true,
+};
+
+export const DEFAULT_LIVE_EARTH_TELEMETRY: LiveEarthTelemetry = {
+  loading: false,
+  lastUpdatedIso: null,
+  cloudsStatus: 'idle',
+  geoSatStatus: 'idle',
+  precipStatus: 'idle',
+  spaceWeatherStatus: 'idle',
+  eventsStatus: 'idle',
+  ecmwfObservedAt: null,
+  geoSatObservedAt: null,
+  precipObservedAt: null,
+  eventsLatestAt: null,
+  kpIndex: null,
+  kpObservedAt: null,
+  ovationTime: null,
+  eventCount: 0,
+  subsolarLat: null,
+  subsolarLon: null,
+};
+
+function smoothstep01(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Parse UTC timestamps from Open-Meteo ("2026-11-27T08:45" without Z),
+ * NOAA ("2026-11-27 03:00:00.000"), or standard ISO-Z strings into epoch ms.
+ */
+export function parseUtcTimestampMs(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  let s = raw.trim();
+  if (!s) return null;
+  if (s.includes(' ') && !s.includes('T')) {
+    s = s.replace(' ', 'T');
+  }
+  if (/^\d{4}-\d{2}-\d{2}T/.test(s) && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    s = `${s}Z`;
+  }
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Format UTC observation timestamp into local clock string + human relative latency (e.g. "16:45 (22分钟前)").
+ */
+export function formatTimestampAndAge(
+  raw: string | null | undefined,
+  fallback = '待获取'
+): string {
+  const ms = parseUtcTimestampMs(raw);
+  if (ms === null) return fallback;
+  const d = new Date(ms);
+  const ageMin = Math.max(0, Date.now() - ms) / 60_000;
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  let timeStr = `${hh}:${mm}`;
+  let ageStr: string;
+  if (ageMin < 2) {
+    ageStr = '刚刚';
+  } else if (ageMin < 60) {
+    ageStr = `${Math.round(ageMin)}分钟前`;
+  } else if (ageMin < 24 * 60) {
+    const hrs = (ageMin / 60).toFixed(1).replace(/\.0$/, '');
+    ageStr = `${hrs}小时前`;
+  } else {
+    timeStr = `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+    ageStr = `${Math.round(ageMin / 1440)}天前`;
+  }
+  return `${timeStr} (${ageStr})`;
+}
+
+export interface QuickEarthCity {
+  id: string;
+  name: string;
+  lat: number;
+  lon: number;
+}
+
+export const LIVE_EARTH_QUICK_CITIES: QuickEarthCity[] = [
+  { id: 'beijing', name: '北京', lat: 39.904, lon: 116.407 },
+  { id: 'tokyo', name: '东京', lat: 35.676, lon: 139.65 },
+  { id: 'london', name: '伦敦', lat: 51.507, lon: -0.128 },
+  { id: 'new_york', name: '纽约', lat: 40.713, lon: -74.006 },
+  { id: 'sydney', name: '悉尼', lat: -33.869, lon: 151.209 },
+];
+
+const EARTH_OBLIQUITY_RAD = (23.44 * Math.PI) / 180;
+const DEG2RAD = Math.PI / 180;
+const RAD2DEG = 180 / Math.PI;
+const UP_Y = new THREE.Vector3(0, 1, 0);
+
+/**
+ * Convert geographic latitude / longitude (degrees) to unit vector on Three.js
+ * SphereGeometry using standard equirectangular UV alignment (u=0.5 -> lon=0 -> +X).
+ */
+export function latLonToLocalUnit(
+  latDeg: number,
+  lonDeg: number,
+  out = new THREE.Vector3()
+): THREE.Vector3 {
+  const lat = latDeg * DEG2RAD;
+  const lon = lonDeg * DEG2RAD;
+  const cosLat = Math.cos(lat);
+  return out.set(cosLat * Math.cos(lon), Math.sin(lat), -cosLat * Math.sin(lon));
+}
+
+/**
+ * Inverse of latLonToLocalUnit: converts unit point in Earth's local frame to degrees.
+ */
+export function localPointToLatLon(localUnit: THREE.Vector3): { lat: number; lon: number } {
+  const ny = THREE.MathUtils.clamp(localUnit.y, -1, 1);
+  const lat = Math.asin(ny) * RAD2DEG;
+  const lon = Math.atan2(-localUnit.z, localUnit.x) * RAD2DEG;
+  return { lat, lon };
+}
+
+export function formatLatLon(lat: number, lon: number): string {
+  const latStr = `${Math.abs(lat).toFixed(1)}°${lat >= 0 ? 'N' : 'S'}`;
+  const lonStr = `${Math.abs(lon).toFixed(1)}°${lon >= 0 ? 'E' : 'W'}`;
+  return `${latStr}, ${lonStr}`;
+}
+
+export function matchNearestCityLabel(lat: number, lon: number): string {
+  for (const city of LIVE_EARTH_QUICK_CITIES) {
+    const dLat = lat - city.lat;
+    const dLon = ((lon - city.lon + 540) % 360) - 180;
+    if (dLat * dLat + dLon * dLon <= 12.25) {
+      return `${city.name} (${formatLatLon(lat, lon)})`;
+    }
+  }
+  return `地球坐标 (${formatLatLon(lat, lon)})`;
+}
+
+/**
+ * Compute current solar declination & subsolar longitude from real UTC clock.
+ */
+export function computeSubsolarPoint(date: Date): { latDeg: number; lonDeg: number } {
+  const startOfYear = Date.UTC(date.getUTCFullYear(), 0, 1);
+  const dayOfYear = Math.floor((date.getTime() - startOfYear) / 86_400_000) + 1;
+  const latDeg = -23.44 * Math.cos(((2 * Math.PI) / 365) * (dayOfYear + 10));
+  const utcHours =
+    date.getUTCHours() + date.getUTCMinutes() / 60 + date.getUTCSeconds() / 3600;
+  const rawLon = ((12 - utcHours) * 15 + 540) % 360;
+  const lonDeg = rawLon - 180;
+  return { latDeg, lonDeg };
+}
+
+/**
+ * Align Earth's 23.44° axial tilt quaternion & Y-spin rotation so the exact real-world
+ * subsolar point faces sunDirWorld (synchronizing UTC day/night terminator globally).
+ */
+export function computeLiveEarthOrientation(
+  date: Date,
+  sunDirWorld: THREE.Vector3
+): {
+  tiltQuat: THREE.Quaternion;
+  rotY: number;
+  subsolarLat: number;
+  subsolarLon: number;
+} {
+  const { latDeg: subsolarLat, lonDeg: subsolarLon } = computeSubsolarPoint(date);
+  const sinDecl = Math.sin(subsolarLat * DEG2RAD);
+  const sinObl = Math.sin(EARTH_OBLIQUITY_RAD);
+  const cosObl = Math.cos(EARTH_OBLIQUITY_RAD);
+
+  const sunHoriz = new THREE.Vector3(sunDirWorld.x, 0, sunDirWorld.z);
+  if (sunHoriz.lengthSq() < 1e-6) {
+    sunHoriz.set(1, 0, 0);
+  } else {
+    sunHoriz.normalize();
+  }
+  const perpHoriz = new THREE.Vector3(-sunHoriz.z, 0, sunHoriz.x);
+  const perpMag = Math.sqrt(Math.max(0, sinObl * sinObl - sinDecl * sinDecl));
+
+  const northWorld = new THREE.Vector3(
+    sunHoriz.x * sinDecl + perpHoriz.x * perpMag,
+    cosObl,
+    sunHoriz.z * sinDecl + perpHoriz.z * perpMag
+  ).normalize();
+
+  const tiltQuat = new THREE.Quaternion().setFromUnitVectors(UP_Y, northWorld);
+  const invTilt = tiltQuat.clone().invert();
+  const sunLocalTilt = sunDirWorld.clone().normalize().applyQuaternion(invTilt);
+
+  const sunLonTilt = Math.atan2(-sunLocalTilt.z, sunLocalTilt.x);
+  const subsolarLonRad = subsolarLon * DEG2RAD;
+  const rotY = sunLonTilt - subsolarLonRad;
+
+  return { tiltQuat, rotY, subsolarLat, subsolarLon };
+}
+
+export function kpToAuroraIntensity(kp: number): number {
+  return THREE.MathUtils.clamp(0.24 + (kp / 9) * 1.26, 0.24, 1.5);
+}
+
+function loadCorsImage(url: string, timeoutMs = 10000): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    let settled = false;
+    const finish = (result: HTMLImageElement | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      img.onload = null;
+      img.onerror = null;
+      resolve(result);
+    };
+    const timer = window.setTimeout(() => finish(null), timeoutMs);
+    img.onload = () => {
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        finish(img);
+      } else {
+        finish(null);
+      }
+    };
+    img.onerror = () => finish(null);
+    img.src = url;
+  });
+}
+
+async function fetchTextWithTimeout(url: string, timeoutMs = 10000): Promise<string | null> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) return null;
+    return await res.text();
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function clamp01(x: number): number {
+  return x < 0 ? 0 : x > 1 ? 1 : x;
+}
+
+function catmullRom(p0: number, p1: number, p2: number, p3: number, t: number): number {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return (
+    0.5 *
+    (2 * p1 +
+      (-p0 + p2) * t +
+      (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+      (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
+  );
+}
+
+export interface LiveCloudGridResult {
+  tex: THREE.DataTexture;
+  coverGrid128x64: Uint8Array;
+  observedAt: string | null;
+}
+
+let ecmwfCloudCache: {
+  fetchedAt: number;
+  coverGrid128x64: Uint8Array;
+  observedAt: string | null;
+} | null = null;
+
+function createEcmwfDataTexture(buf: Uint8Array): THREE.DataTexture {
+  const tex = new THREE.DataTexture(buf, 128, 64, THREE.RGBAFormat, THREE.UnsignedByteType);
+  tex.flipY = false;
+  tex.generateMipmaps = false;
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Seamless global 3-layer real-time cloud cover map via Open-Meteo ECMWF/GFS 10°×10° batch grid
+ * (36×17 = 612 pts fetched in 2 parallel batches), bicubically upsampled to a periodic 128×64 RGBA
+ * DataTexture (R=total, G=low, B=mid, A=high). Eliminates swath seams & snow false-positives.
+ */
+export async function fetchLiveCloudTexture(forceRefresh = false): Promise<LiveCloudGridResult | null> {
+  if (
+    !forceRefresh &&
+    ecmwfCloudCache &&
+    Date.now() - ecmwfCloudCache.fetchedAt < 10 * 60_000
+  ) {
+    const clonedBuf = new Uint8Array(ecmwfCloudCache.coverGrid128x64);
+    return {
+      tex: createEcmwfDataTexture(clonedBuf),
+      coverGrid128x64: clonedBuf,
+      observedAt: ecmwfCloudCache.observedAt,
+    };
+  }
+
+  const COLS = 36;
+  const LAT_BANDS = [-80, -70, -60, -50, -40, -30, -20, -10, 0, 10, 20, 30, 40, 50, 60, 70, 80];
+  const ROWS_WITH_POLES = LAT_BANDS.length + 2; // 19 rows: -90..+90 at 10-deg step
+  const SPLIT_ROW = 9; // -80..0 (324 pts) & 10..80 (288 pts)
+
+  const buildBatchUrl = (latSlice: number[]): string => {
+    const lats: number[] = [];
+    const lons: number[] = [];
+    for (let r = 0; r < latSlice.length; r++) {
+      for (let c = 0; c < COLS; c++) {
+        lats.push(latSlice[r]);
+        lons.push(-180 + c * 10);
+      }
+    }
+    return (
+      `https://api.open-meteo.com/v1/forecast?latitude=${lats.join(',')}&longitude=${lons.join(',')}` +
+      '&current=cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high'
+    );
+  };
+
+  type BatchItem = {
+    current?: {
+      time?: string;
+      cloud_cover?: number;
+      cloud_cover_low?: number;
+      cloud_cover_mid?: number;
+      cloud_cover_high?: number;
+    };
+  };
+
+  const fetchBatch = async (latSlice: number[]): Promise<BatchItem[] | null> => {
+    const text = await fetchTextWithTimeout(buildBatchUrl(latSlice), 12000);
+    if (!text) return null;
+    try {
+      const json = JSON.parse(text);
+      const expected = latSlice.length * COLS;
+      return Array.isArray(json) && json.length >= expected ? (json as BatchItem[]) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const [batchA, batchB] = await Promise.all([
+    fetchBatch(LAT_BANDS.slice(0, SPLIT_ROW)),
+    fetchBatch(LAT_BANDS.slice(SPLIT_ROW)),
+  ]);
+  if (!batchA || !batchB) {
+    if (ecmwfCloudCache) {
+      const staleBuf = new Uint8Array(ecmwfCloudCache.coverGrid128x64);
+      return {
+        tex: createEcmwfDataTexture(staleBuf),
+        coverGrid128x64: staleBuf,
+        observedAt: ecmwfCloudCache.observedAt,
+      };
+    }
+    return null;
+  }
+  const parsed = [...batchA, ...batchB];
+
+  // Grid stored row-major [row][col][4]: total, low, mid, high in [0..1]
+  const grid = new Float32Array(ROWS_WITH_POLES * COLS * 4);
+  let observedAt: string | null = null;
+  for (let r = 0; r < LAT_BANDS.length; r++) {
+    const destRow = r + 1;
+    for (let c = 0; c < COLS; c++) {
+      const cur = parsed[r * COLS + c]?.current;
+      if (!observedAt && typeof cur?.time === 'string') {
+        observedAt = cur.time;
+      }
+      const base = (destRow * COLS + c) * 4;
+      grid[base] = clamp01(Number(cur?.cloud_cover ?? 0) / 100);
+      grid[base + 1] = clamp01(Number(cur?.cloud_cover_low ?? cur?.cloud_cover ?? 0) / 100);
+      grid[base + 2] = clamp01(Number(cur?.cloud_cover_mid ?? 0) / 100);
+      grid[base + 3] = clamp01(Number(cur?.cloud_cover_high ?? 0) / 100);
+    }
+  }
+
+  // Synthesize smooth azimuthal mean pole caps at row 0 (-90S) and row 18 (+90N)
+  for (let ch = 0; ch < 4; ch++) {
+    let southSum = 0;
+    let northSum = 0;
+    for (let c = 0; c < COLS; c++) {
+      southSum += grid[(1 * COLS + c) * 4 + ch];
+      northSum += grid[((ROWS_WITH_POLES - 2) * COLS + c) * 4 + ch];
+    }
+    const sMean = southSum / COLS;
+    const nMean = northSum / COLS;
+    for (let c = 0; c < COLS; c++) {
+      grid[(0 * COLS + c) * 4 + ch] = sMean;
+      grid[((ROWS_WITH_POLES - 1) * COLS + c) * 4 + ch] = nMean;
+    }
+  }
+
+  // Periodic Catmull-Rom bicubic upsample to 128x64 RGBA DataTexture (u=0 -> -180W, v=0 -> -90S)
+  const outW = 128;
+  const outH = 64;
+  const outBuf = new Uint8Array(outW * outH * 4);
+
+  const sampleCell = (r: number, c: number, ch: number): number => {
+    const rr = Math.max(0, Math.min(ROWS_WITH_POLES - 1, r));
+    const cc = ((c % COLS) + COLS) % COLS;
+    return grid[(rr * COLS + cc) * 4 + ch];
+  };
+
+  for (let y = 0; y < outH; y++) {
+    const v = (y + 0.5) / outH;
+    const gy = v * (ROWS_WITH_POLES - 1);
+    const r1 = Math.floor(gy);
+    const ty = gy - r1;
+
+    for (let x = 0; x < outW; x++) {
+      const u = (x + 0.5) / outW;
+      const gx = u * COLS;
+      const c1 = Math.floor(gx);
+      const tx = gx - c1;
+
+      const outIdx = (y * outW + x) * 4;
+      for (let ch = 0; ch < 4; ch++) {
+        const rowVals: [number, number, number, number] = [0, 0, 0, 0];
+        for (let dy = -1; dy <= 2; dy++) {
+          const p0 = sampleCell(r1 + dy, c1 - 1, ch);
+          const p1 = sampleCell(r1 + dy, c1, ch);
+          const p2 = sampleCell(r1 + dy, c1 + 1, ch);
+          const p3 = sampleCell(r1 + dy, c1 + 2, ch);
+          rowVals[dy + 1] = catmullRom(p0, p1, p2, p3, tx);
+        }
+        const val = clamp01(catmullRom(rowVals[0], rowVals[1], rowVals[2], rowVals[3], ty));
+        outBuf[outIdx + ch] = Math.round(val * 255);
+      }
+    }
+  }
+
+  ecmwfCloudCache = {
+    fetchedAt: Date.now(),
+    coverGrid128x64: new Uint8Array(outBuf),
+    observedAt,
+  };
+  return { tex: createEcmwfDataTexture(outBuf), coverGrid128x64: outBuf, observedAt };
+}
+
+/**
+ * NASA GIBS composite Geostationary Band 13 Clean Infrared (Himawari-9 + GOES-West + GOES-East).
+ */
+export async function fetchLiveGeoSatImage(forceRefresh = false): Promise<HTMLImageElement | null> {
+  const bucket = forceRefresh ? `&_t=${Math.floor(Date.now() / (10 * 60_000))}` : '';
+  const url =
+    'https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?service=WMS&request=GetMap&version=1.3.0' +
+    '&layers=Himawari_AHI_Band13_Clean_Infrared,GOES-West_ABI_Band13_Clean_Infrared,GOES-East_ABI_Band13_Clean_Infrared' +
+    '&styles=&format=image/png&transparent=true&width=1024&height=512&crs=EPSG:4326&bbox=-90,-180,90,180' +
+    bucket;
+  return loadCorsImage(url, 12000);
+}
+
+function boxSmoothPeriodicChannel(
+  src: Float32Array,
+  w: number,
+  h: number,
+  radius: number
+): Float32Array {
+  const totalPx = w * h;
+  const invWin = 1 / (2 * radius + 1);
+  const horiz = new Float32Array(totalPx);
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w;
+    let sum = 0;
+    for (let k = -radius; k <= radius; k++) {
+      const xx = ((k % w) + w) % w;
+      sum += src[rowOff + xx];
+    }
+    horiz[rowOff] = sum * invWin;
+    for (let x = 1; x < w; x++) {
+      const addX = (x + radius) % w;
+      const subX = (x - radius - 1 + w) % w;
+      sum += src[rowOff + addX] - src[rowOff + subX];
+      horiz[rowOff + x] = sum * invWin;
+    }
+  }
+
+  const out = new Float32Array(totalPx);
+  for (let x = 0; x < w; x++) {
+    let sum = 0;
+    for (let k = -radius; k <= radius; k++) {
+      const yy = Math.max(0, Math.min(h - 1, k));
+      sum += horiz[yy * w + x];
+    }
+    out[x] = sum * invWin;
+    for (let y = 1; y < h; y++) {
+      const addY = Math.min(h - 1, y + radius);
+      const subY = Math.max(0, y - radius - 1);
+      sum += horiz[addY * w + x] - horiz[subY * w + x];
+      out[y * w + x] = sum * invWin;
+    }
+  }
+  return out;
+}
+
+/**
+ * Derive a feathered GeoSat mask + cloud/convection DataTexture (flipY=true) aligned to the color texture.
+ * Applies a separable r=16 inward disk feather and ECMWF clear-ground suppression against cold winter terrain.
+ */
+export function buildGeoSatTexturesFromImage(
+  img: HTMLImageElement,
+  ecmwfBuf128x64: Uint8Array | null
+): { maskTex: THREE.DataTexture; colorTex: THREE.Texture } | null {
+  const w = 1024;
+  const h = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.drawImage(img, 0, 0, w, h);
+  let rgba: Uint8ClampedArray;
+  try {
+    rgba = ctx.getImageData(0, 0, w, h).data;
+  } catch {
+    return null;
+  }
+
+  const totalPx = w * h;
+  const isCovered = new Float32Array(totalPx);
+  for (let i = 0; i < totalPx; i++) {
+    isCovered[i] = rgba[i * 4 + 3] >= 8 ? 1 : 0;
+  }
+
+  // O(W*H) separable running-sum box blur (r=16 px) for smooth inward disk feathering
+  const blur = boxSmoothPeriodicChannel(isCovered, w, h, 16);
+
+  const sampleEcmwfTotal = (u: number, vSouthUp: number): number => {
+    if (!ecmwfBuf128x64) return 1.0;
+    const fx = u * 128 - 0.5;
+    const fy = vSouthUp * 64 - 0.5;
+    const x0 = ((Math.floor(fx) % 128) + 128) % 128;
+    const x1 = (x0 + 1) % 128;
+    const y0 = Math.max(0, Math.min(63, Math.floor(fy)));
+    const y1 = Math.max(0, Math.min(63, y0 + 1));
+    const tx = fx - Math.floor(fx);
+    const ty = fy - Math.floor(fy);
+    const c00 = ecmwfBuf128x64[(y0 * 128 + x0) * 4] / 255;
+    const c10 = ecmwfBuf128x64[(y0 * 128 + x1) * 4] / 255;
+    const c01 = ecmwfBuf128x64[(y1 * 128 + x0) * 4] / 255;
+    const c11 = ecmwfBuf128x64[(y1 * 128 + x1) * 4] / 255;
+    return (c00 * (1 - tx) + c10 * tx) * (1 - ty) + (c01 * (1 - tx) + c11 * tx) * ty;
+  };
+
+  const satCloudRaw = new Float32Array(totalPx);
+  const diskMaskArr = new Float32Array(totalPx);
+  const chromaArr = new Float32Array(totalPx);
+  for (let y = 0; y < h; y++) {
+    const vNorthUp = (y + 0.5) / h;
+    const vSouthUp = 1 - vNorthUp;
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      if (isCovered[idx] <= 0.5) continue;
+
+      const p = idx * 4;
+      diskMaskArr[idx] = clamp01((blur[idx] - 0.52) / 0.48);
+      const r = rgba[p] / 255;
+      const g = rgba[p + 1] / 255;
+      const b = rgba[p + 2] / 255;
+      const vMax = Math.max(r, g, b);
+      const vMin = Math.min(r, g, b);
+      const vSat = (vMax - vMin) / Math.max(vMax, 1e-4);
+
+      const chroma = smoothstep01(0.14, 0.36, vSat) * smoothstep01(0.28, 0.52, vMax);
+      const grayCloud = Math.pow(smoothstep01(0.42, 0.96, vMax), 1.25);
+      let satCloud = Math.max(grayCloud, chroma * 0.92);
+
+      if (ecmwfBuf128x64) {
+        const u = (x + 0.5) / w;
+        const ecmwfCov = sampleEcmwfTotal(u, vSouthUp);
+        const groundGuard = Math.max(chroma, smoothstep01(0.06, 0.26, ecmwfCov));
+        satCloud *= groundGuard;
+      }
+
+      satCloudRaw[idx] = satCloud;
+      chromaArr[idx] = chroma;
+    }
+  }
+
+  // Soften 1-px stairsteps on isolated GeoSat clouds into feathered halos for GPU volumetric carving
+  const satCloudSmooth = boxSmoothPeriodicChannel(
+    boxSmoothPeriodicChannel(satCloudRaw, w, h, 2),
+    w,
+    h,
+    2
+  );
+
+  const maskBuf = new Uint8Array(totalPx * 4);
+  for (let i = 0; i < totalPx; i++) {
+    const p = i * 4;
+    if (isCovered[i] <= 0.5) {
+      maskBuf[p + 3] = 255;
+      continue;
+    }
+    maskBuf[p] = Math.round(clamp01(satCloudSmooth[i]) * 255);
+    maskBuf[p + 1] = Math.round(diskMaskArr[i] * 255);
+    maskBuf[p + 2] = Math.round(clamp01(chromaArr[i]) * 255);
+    maskBuf[p + 3] = 255;
+  }
+
+  const maskTex = new THREE.DataTexture(maskBuf, w, h, THREE.RGBAFormat, THREE.UnsignedByteType);
+  maskTex.flipY = true;
+  maskTex.generateMipmaps = false;
+  maskTex.colorSpace = THREE.NoColorSpace;
+  maskTex.wrapS = THREE.RepeatWrapping;
+  maskTex.wrapT = THREE.ClampToEdgeWrapping;
+  maskTex.minFilter = THREE.LinearFilter;
+  maskTex.magFilter = THREE.LinearFilter;
+  maskTex.needsUpdate = true;
+
+  const colorTex = new THREE.Texture(img);
+  colorTex.colorSpace = THREE.SRGBColorSpace;
+  colorTex.wrapS = THREE.RepeatWrapping;
+  colorTex.wrapT = THREE.ClampToEdgeWrapping;
+  colorTex.minFilter = THREE.LinearFilter;
+  colorTex.magFilter = THREE.LinearFilter;
+  colorTex.needsUpdate = true;
+
+  return { maskTex, colorTex };
+}
+
+let gibsCapCache: { fetchedAt: number; geoSatTime: string | null; precipTime: string | null } | null =
+  null;
+
+function extractGibsLayerLatestTime(xml: string, layerName: string): string | null {
+  const marker = `<Name>${layerName}</Name>`;
+  const idx = xml.indexOf(marker);
+  if (idx < 0) return null;
+  const block = xml.slice(idx, idx + 2500);
+  const dimIdx = block.indexOf('<Dimension');
+  if (dimIdx < 0) return null;
+  const dimEnd = block.indexOf('</Dimension>', dimIdx);
+  const dimSlice = block.slice(dimIdx, dimEnd > dimIdx ? dimEnd + 12 : dimIdx + 600);
+  const defMatch = dimSlice.match(/default="(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)"/);
+  if (defMatch) return defMatch[1];
+  const allTimes = dimSlice.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z/g);
+  return allTimes && allTimes.length > 0 ? allTimes[allTimes.length - 1] : null;
+}
+
+/**
+ * Parse exact latest observation ISO timestamps from NASA GIBS WMS GetCapabilities
+ * for Himawari/GOES Band 13 IR and IMERG 30-min Precipitation (10-min cache).
+ */
+export async function fetchGibsLatestTimestamps(forceRefresh = false): Promise<{
+  geoSatTime: string | null;
+  precipTime: string | null;
+}> {
+  if (!forceRefresh && gibsCapCache && Date.now() - gibsCapCache.fetchedAt < 10 * 60_000) {
+    return { geoSatTime: gibsCapCache.geoSatTime, precipTime: gibsCapCache.precipTime };
+  }
+  const url =
+    'https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?service=WMS&request=GetCapabilities&version=1.3.0';
+  const xml = await fetchTextWithTimeout(url, 15000);
+  if (!xml) {
+    return {
+      geoSatTime: gibsCapCache?.geoSatTime ?? null,
+      precipTime: gibsCapCache?.precipTime ?? null,
+    };
+  }
+  const geoSatTime =
+    extractGibsLayerLatestTime(xml, 'Himawari_AHI_Band13_Clean_Infrared') ??
+    extractGibsLayerLatestTime(xml, 'GOES-West_ABI_Band13_Clean_Infrared') ??
+    extractGibsLayerLatestTime(xml, 'GOES-East_ABI_Band13_Clean_Infrared');
+  const precipTime = extractGibsLayerLatestTime(xml, 'IMERG_Precipitation_Rate_30min');
+  gibsCapCache = { fetchedAt: Date.now(), geoSatTime, precipTime };
+  return { geoSatTime, precipTime };
+}
+
+/**
+ * NASA GIBS GPM IMERG 30-min real-time precipitation radar WMS layer (EPSG:4326).
+ */
+export async function fetchLivePrecipTexture(forceRefresh = false): Promise<THREE.Texture | null> {
+  const bucket = forceRefresh ? `&_t=${Math.floor(Date.now() / (15 * 60_000))}` : '';
+  const url =
+    'https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?service=WMS&request=GetMap&version=1.3.0&layers=IMERG_Precipitation_Rate_30min&styles=&format=image/png&transparent=true&width=1024&height=512&crs=EPSG:4326&bbox=-90,-180,90,180' +
+    bucket;
+  const img = await loadCorsImage(url, 12000);
+  if (!img) return null;
+
+  const tex = new THREE.Texture(img);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * NOAA SWPC live Planetary Kp index + OVATION 30-min global aurora oval probability texture.
+ */
+export async function fetchLiveSpaceWeather(): Promise<{
+  kpIndex: number | null;
+  kpObservedAt: string | null;
+  ovationTex: THREE.DataTexture | null;
+  ovationTime: string | null;
+}> {
+  const [kpText, ovText] = await Promise.all([
+    fetchTextWithTimeout('https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json', 10000),
+    fetchTextWithTimeout('https://services.swpc.noaa.gov/json/ovation_aurora_latest.json', 12000),
+  ]);
+
+  let kpIndex: number | null = null;
+  let kpObservedAt: string | null = null;
+
+  if (kpText) {
+    try {
+      const parsed = JSON.parse(kpText) as unknown[];
+      for (let i = parsed.length - 1; i >= 0; i--) {
+        const entry = parsed[i];
+        if (Array.isArray(entry) && entry.length >= 2) {
+          const val = Number(entry[1]);
+          if (Number.isFinite(val)) {
+            kpIndex = val;
+            kpObservedAt = typeof entry[0] === 'string' ? entry[0] : null;
+            break;
+          }
+        } else if (entry && typeof entry === 'object') {
+          const rec = entry as Record<string, unknown>;
+          const val = Number(rec.Kp ?? rec.kp_index ?? rec.kp);
+          if (Number.isFinite(val)) {
+            kpIndex = val;
+            kpObservedAt = typeof rec.time_tag === 'string' ? rec.time_tag : null;
+            break;
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed Kp payload
+    }
+  }
+
+  let ovationTex: THREE.DataTexture | null = null;
+  let ovationTime: string | null = null;
+
+  if (ovText) {
+    try {
+      const ov = JSON.parse(ovText) as {
+        'Forecast Time'?: string;
+        forecast_time?: string;
+        coordinates?: [number, number, number][];
+      };
+      ovationTime = ov['Forecast Time'] ?? ov.forecast_time ?? null;
+      if (Array.isArray(ov.coordinates) && ov.coordinates.length > 0) {
+        const w = 360;
+        const h = 181;
+        const buf = new Uint8Array(w * h * 4);
+        for (let i = 0; i < buf.length; i += 4) {
+          buf[i + 3] = 255;
+        }
+        for (const pt of ov.coordinates) {
+          if (!Array.isArray(pt) || pt.length < 3) continue;
+          const lon = Number(pt[0]);
+          const lat = Number(pt[1]);
+          const prob = Number(pt[2]);
+          if (!Number.isFinite(lon) || !Number.isFinite(lat) || !Number.isFinite(prob)) continue;
+          // Map Greenwich lon=0 to u=0.5 (col=180) matching Three.js SphereGeometry UV
+          const col = (((Math.round(lon) % 360) + 360 + 180) % 360);
+          const row = Math.min(180, Math.max(0, Math.round(lat + 90)));
+          const v = Math.min(255, Math.max(0, Math.round(prob * 2.55)));
+          const idx = (row * w + col) * 4;
+          buf[idx] = v;
+          buf[idx + 1] = v;
+          buf[idx + 2] = v;
+          buf[idx + 3] = 255;
+        }
+        ovationTex = new THREE.DataTexture(buf, w, h, THREE.RGBAFormat, THREE.UnsignedByteType);
+        ovationTex.flipY = false;
+        ovationTex.generateMipmaps = false;
+        ovationTex.wrapS = THREE.RepeatWrapping;
+        ovationTex.wrapT = THREE.ClampToEdgeWrapping;
+        ovationTex.minFilter = THREE.LinearFilter;
+        ovationTex.magFilter = THREE.LinearFilter;
+        ovationTex.colorSpace = THREE.NoColorSpace;
+        ovationTex.needsUpdate = true;
+      }
+    } catch {
+      // Ignore malformed OVATION payload
+    }
+  }
+
+  return { kpIndex, kpObservedAt, ovationTex, ovationTime };
+}
+
+function extractGeometryPoint(geom: { type?: string; coordinates?: unknown }): [number, number] | null {
+  if (!geom || !geom.coordinates) return null;
+  if (geom.type === 'Point' && Array.isArray(geom.coordinates) && geom.coordinates.length >= 2) {
+    const lon = Number(geom.coordinates[0]);
+    const lat = Number(geom.coordinates[1]);
+    if (Number.isFinite(lat) && Number.isFinite(lon)) return [lon, lat];
+  } else if (geom.type === 'Polygon' && Array.isArray(geom.coordinates) && Array.isArray(geom.coordinates[0])) {
+    const ring = geom.coordinates[0] as unknown[];
+    let sumLon = 0;
+    let sumLat = 0;
+    let count = 0;
+    for (const c of ring) {
+      if (Array.isArray(c) && c.length >= 2) {
+        sumLon += Number(c[0]);
+        sumLat += Number(c[1]);
+        count++;
+      }
+    }
+    if (count > 0) return [sumLon / count, sumLat / count];
+  }
+  return null;
+}
+
+/**
+ * NASA EONET v3 global active natural events (cyclones, volcanoes, wildfires).
+ */
+export async function fetchLiveEarthEvents(): Promise<LiveEarthEvent[]> {
+  const text = await fetchTextWithTimeout(
+    'https://eonet.gsfc.nasa.gov/api/v3/events?status=open&limit=60',
+    10000
+  );
+  if (!text) return [];
+
+  try {
+    const data = JSON.parse(text) as {
+      events?: Array<{
+        id: string;
+        title: string;
+        description?: string | null;
+        categories?: Array<{ id: string }>;
+        geometry?: Array<{ date?: string; type?: string; coordinates?: unknown }>;
+      }>;
+    };
+    if (!Array.isArray(data.events)) return [];
+
+    const storms: LiveEarthEvent[] = [];
+    const volcanoes: LiveEarthEvent[] = [];
+    const fires: LiveEarthEvent[] = [];
+
+    for (const ev of data.events) {
+      const catId = ev.categories?.[0]?.id;
+      if (catId !== 'severeStorms' && catId !== 'volcanoes' && catId !== 'wildfires') continue;
+      const latestGeom = ev.geometry?.[ev.geometry.length - 1];
+      if (!latestGeom) continue;
+      const pt = extractGeometryPoint(latestGeom);
+      if (!pt) continue;
+      const item: LiveEarthEvent = {
+        id: ev.id,
+        title: ev.title,
+        category: catId,
+        lon: pt[0],
+        lat: pt[1],
+        date: latestGeom.date ?? '',
+        description: ev.description ?? undefined,
+      };
+      if (catId === 'severeStorms') storms.push(item);
+      else if (catId === 'volcanoes') volcanoes.push(item);
+      else fires.push(item);
+    }
+
+    return [...storms.slice(0, 8), ...volcanoes.slice(0, 6), ...fires.slice(0, 6)];
+  } catch {
+    return [];
+  }
+}
+
+function decodeWmoWeather(code: number): { label: string; emoji: string } {
+  if (code === 0) return { label: '晴朗无云', emoji: '☀️' };
+  if (code <= 2) return { label: '少云 / 局部多云', emoji: '⛅' };
+  if (code === 3) return { label: '阴天厚云', emoji: '☁️' };
+  if (code === 45 || code === 48) return { label: '雾 / 冻雾', emoji: '🌫️' };
+  if (code >= 51 && code <= 57) return { label: '毛毛雨', emoji: '🌦️' };
+  if (code >= 61 && code <= 67) return { label: code >= 65 ? '强降雨' : '降雨', emoji: '🌧️' };
+  if (code >= 71 && code <= 77) return { label: '降雪 / 冰晶', emoji: '❄️' };
+  if (code >= 80 && code <= 82) return { label: '阵雨', emoji: '🌦️' };
+  if (code === 85 || code === 86) return { label: '阵雪', emoji: '🌨️' };
+  if (code >= 95) return { label: '强对流雷暴', emoji: '⛈️' };
+  return { label: '多变天气', emoji: '🌤️' };
+}
+
+function formatWindDirection(deg: number): string {
+  const dirs = ['北风', '东北风', '东风', '东南风', '南风', '西南风', '西风', '西北风'];
+  const idx = Math.round(((deg % 360) + 360) % 360 / 45) % 8;
+  return dirs[idx];
+}
+
+function formatLocalSolarTime(lon: number, now = new Date()): string {
+  const utcMinutes = now.getUTCHours() * 60 + now.getUTCMinutes();
+  const offsetMinutes = Math.round((lon / 15) * 60);
+  const localMinutes = ((utcMinutes + offsetMinutes) % 1440 + 1440) % 1440;
+  const hh = String(Math.floor(localMinutes / 60)).padStart(2, '0');
+  const mm = String(localMinutes % 60).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+const pointWeatherCache = new Map<string, { fetchedAt: number; data: EarthWeatherProbe }>();
+
+/**
+ * Open-Meteo real-time local surface weather lookup for any lat/lon on Earth.
+ */
+export async function fetchPointWeather(
+  lat: number,
+  lon: number,
+  labelOverride?: string,
+  eventMeta?: { title: string; category: LiveEarthEventCategory }
+): Promise<EarthWeatherProbe> {
+  const label = labelOverride ?? matchNearestCityLabel(lat, lon);
+  const localSolarTime = formatLocalSolarTime(lon);
+  const cacheKey = `${lat.toFixed(1)},${lon.toFixed(1)}`;
+  const cached = pointWeatherCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < 5 * 60_000) {
+    return {
+      ...cached.data,
+      label,
+      localSolarTime,
+      eventTitle: eventMeta?.title,
+      eventCategory: eventMeta?.category,
+    };
+  }
+
+  const url =
+    `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(3)}&longitude=${lon.toFixed(3)}` +
+    '&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,cloud_cover,surface_pressure,wind_speed_10m,wind_direction_10m';
+
+  let text = await fetchTextWithTimeout(url, 10000);
+  if (!text) {
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    text = await fetchTextWithTimeout(url, 10000);
+  }
+  if (!text) {
+    return {
+      lat,
+      lon,
+      label,
+      loading: false,
+      localSolarTime,
+      error: '实时气象站连接超时，当前处于离线状态',
+      eventTitle: eventMeta?.title,
+      eventCategory: eventMeta?.category,
+    };
+  }
+
+  try {
+    const json = JSON.parse(text) as {
+      current?: {
+        time?: string;
+        temperature_2m?: number;
+        apparent_temperature?: number;
+        relative_humidity_2m?: number;
+        precipitation?: number;
+        weather_code?: number;
+        cloud_cover?: number;
+        surface_pressure?: number;
+        wind_speed_10m?: number;
+        wind_direction_10m?: number;
+      };
+    };
+    const c = json.current;
+    if (!c) {
+      throw new Error('Missing current payload');
+    }
+    const code = Number(c.weather_code ?? 0);
+    const decoded = decodeWmoWeather(code);
+    const windDeg = Number(c.wind_direction_10m ?? 0);
+
+    const probe: EarthWeatherProbe = {
+      lat,
+      lon,
+      label,
+      loading: false,
+      temperatureC: c.temperature_2m,
+      apparentTempC: c.apparent_temperature,
+      humidityPct: c.relative_humidity_2m,
+      precipitationMm: c.precipitation,
+      cloudCoverPct: c.cloud_cover,
+      pressureHpa: c.surface_pressure,
+      windSpeedKmh: c.wind_speed_10m,
+      windDirDeg: windDeg,
+      windDirLabel: formatWindDirection(windDeg),
+      weatherCode: code,
+      weatherLabel: decoded.label,
+      weatherEmoji: decoded.emoji,
+      localSolarTime,
+      observedTime: c.time,
+      eventTitle: eventMeta?.title,
+      eventCategory: eventMeta?.category,
+    };
+    pointWeatherCache.set(cacheKey, { fetchedAt: Date.now(), data: probe });
+    return probe;
+  } catch {
+    return {
+      lat,
+      lon,
+      label,
+      loading: false,
+      localSolarTime,
+      error: '气象数据解析失败',
+      eventTitle: eventMeta?.title,
+      eventCategory: eventMeta?.category,
+    };
+  }
+}

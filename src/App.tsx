@@ -26,6 +26,7 @@ import { BodyListDrawer } from './ui/BodyListDrawer';
 import { BottomDock } from './ui/BottomDock';
 import { DirectorPanel } from './ui/DirectorPanel';
 import { InspectorPanel } from './ui/InspectorPanel';
+import { LiveEarthOverlay } from './ui/LiveEarthOverlay';
 import { SaveLoadModal } from './ui/SaveLoadModal';
 import { TopBar } from './ui/TopBar';
 
@@ -162,6 +163,12 @@ export function App() {
       onWormholeTransitChange: (state) => {
         useCosmosStore.setState({ wormholeTransit: state });
       },
+      onEarthSurfaceProbe: (_bodyId, lat, lon) => {
+        void useCosmosStore.getState().probeEarthWeather(lat, lon);
+      },
+      onEarthMarkersUpdate: (markers) => {
+        useCosmosStore.getState().setLiveEarthMarkers(markers);
+      },
     });
 
     useCosmosStore.getState().attachRuntime(engine, sceneManager);
@@ -258,6 +265,7 @@ export function App() {
       {hudVisible ? (
         <div className="hud-layer">
           <BodyLabelsOverlay />
+          <LiveEarthOverlay />
           <TopBar />
           <BodyListDrawer />
           <DirectorPanel />

@@ -24,6 +24,21 @@ import {
 import { GraphicsQuality, SceneManager } from '../render/SceneManager';
 import { isMp4RecordingSupported } from '../render/VideoRecorder';
 import {
+  buildGeoSatTexturesFromImage,
+  computeSubsolarPoint,
+  DEFAULT_LIVE_EARTH_CONFIG,
+  DEFAULT_LIVE_EARTH_TELEMETRY,
+  fetchGibsLatestTimestamps,
+  fetchLiveCloudTexture,
+  fetchLiveEarthEvents,
+  fetchLiveGeoSatImage,
+  fetchLivePrecipTexture,
+  fetchLiveSpaceWeather,
+  fetchPointWeather,
+  kpToAuroraIntensity,
+  parseUtcTimestampMs,
+} from '../services/liveEarthService';
+import {
   createReturnWormholeBody,
   getWormholeDestinationName,
   SCENARIOS,
@@ -52,9 +67,15 @@ import {
   DirectorRecordingResult,
   DirectorResolution,
   DirectorVideoFormat,
+  EarthWeatherProbe,
   GalaxySpectrumMode,
   KilonovaEvent,
   LaunchMode,
+  LiveEarthEvent,
+  LiveEarthEventCategory,
+  LiveEarthScreenMarker,
+  LiveEarthTelemetry,
+  LiveEarthVisualConfig,
   NebulaSpectrumMode,
   ScaleMode,
   ScenarioDefinition,
@@ -112,6 +133,13 @@ interface CosmosState {
     destinationName: string;
     phase: 'dive' | 'emerge';
   } | null;
+
+  // Live Earth Weather & Space Weather State
+  liveEarthConfig: LiveEarthVisualConfig;
+  liveEarthTelemetry: LiveEarthTelemetry;
+  liveEarthEvents: LiveEarthEvent[];
+  liveEarthMarkers: LiveEarthScreenMarker[];
+  earthWeatherProbe: EarthWeatherProbe | null;
 
   bodies: BodySnapshot[];
   screenLabels: ScreenLabel[];
@@ -194,6 +222,25 @@ interface CosmosState {
   resetAstroStack: () => void;
   exportAstroPhoto: () => void;
 
+  // Live Earth Weather & Space Weather Actions
+  setLiveEarthActive: (active: boolean) => void;
+  updateLiveEarthConfig: (patch: Partial<LiveEarthVisualConfig>) => void;
+  refreshLiveEarthData: (force?: boolean) => Promise<void>;
+  probeEarthWeather: (
+    lat: number,
+    lon: number,
+    labelOverride?: string,
+    eventMeta?: { title: string; category: LiveEarthEventCategory }
+  ) => Promise<void>;
+  focusAndProbeEarthLocation: (
+    lat: number,
+    lon: number,
+    labelOverride?: string,
+    eventMeta?: { title: string; category: LiveEarthEventCategory }
+  ) => void;
+  clearEarthWeatherProbe: () => void;
+  setLiveEarthMarkers: (markers: LiveEarthScreenMarker[]) => void;
+
   selectBody: (id: string | null) => void;
   focusBody: (id: string | null, zoomCloser?: boolean) => void;
   enterSurfaceView: (id: string) => void;
@@ -265,6 +312,8 @@ interface CosmosState {
 }
 
 let toastTimer: number | null = null;
+let liveEarthRefreshSeq = 0;
+let liveEarthProbeSeq = 0;
 
 function applyMassUpdate(
   body: NonNullable<ReturnType<SimulationEngine['getBody']>>,
@@ -338,6 +387,11 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
     completed: false,
   },
   wormholeTransit: null,
+  liveEarthConfig: { ...DEFAULT_LIVE_EARTH_CONFIG },
+  liveEarthTelemetry: { ...DEFAULT_LIVE_EARTH_TELEMETRY },
+  liveEarthEvents: [],
+  liveEarthMarkers: [],
+  earthWeatherProbe: null,
 
   bodies: [],
   screenLabels: [],
@@ -404,6 +458,15 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
       cosmosAudio.playCmeLaunch();
     }
 
+    const prevLiveConfig = get().liveEarthConfig;
+    const isLiveEarthPreset = scenario.id === 'live_earth';
+    const nextLiveConfig: LiveEarthVisualConfig = {
+      ...prevLiveConfig,
+      active: isLiveEarthPreset,
+    };
+    sceneManager.setLiveEarthConfig(nextLiveConfig);
+    sceneManager.setEarthProbeCoords(null);
+
     set({
       scenarioId: scenario.id,
       paused: false,
@@ -420,6 +483,9 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
       directorTotalSec: 0,
       directorActiveIndex: 0,
       directorPlaying: false,
+      liveEarthConfig: nextLiveConfig,
+      liveEarthMarkers: [],
+      earthWeatherProbe: null,
       astroStackStatus: {
         stacking: false,
         stackedFrames: 0,
@@ -432,6 +498,9 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
       focusBodyId: sceneManager.focusBodyId,
       bodies: engine.getBodySnapshots(),
     });
+    if (isLiveEarthPreset) {
+      void get().refreshLiveEarthData(false);
+    }
     get().showToast(`已载入预设：${scenario.name}`);
   },
 
@@ -659,6 +728,214 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
         : `📷 已出片（实时光学观测）：${res.filename}`
     );
   },
+
+  setLiveEarthActive: (active) => {
+    const { sceneManager, liveEarthConfig } = get();
+    const nextConfig: LiveEarthVisualConfig = { ...liveEarthConfig, active };
+    sceneManager?.setLiveEarthConfig(nextConfig);
+    if (!active) {
+      liveEarthRefreshSeq++;
+      liveEarthProbeSeq++;
+      sceneManager?.setEarthProbeCoords(null);
+      set({
+        liveEarthConfig: nextConfig,
+        liveEarthMarkers: [],
+        earthWeatherProbe: null,
+        liveEarthTelemetry: { ...get().liveEarthTelemetry, loading: false },
+      });
+      get().showToast('🌍 已退出实时地球气象模式（恢复物理沙盒云图）');
+      return;
+    }
+
+    set({ liveEarthConfig: nextConfig });
+    void get().refreshLiveEarthData(false);
+  },
+
+  updateLiveEarthConfig: (patch) => {
+    const { sceneManager, liveEarthConfig, liveEarthTelemetry } = get();
+    const nextConfig: LiveEarthVisualConfig = { ...liveEarthConfig, ...patch };
+    sceneManager?.setLiveEarthConfig(nextConfig);
+    set({
+      liveEarthConfig: nextConfig,
+      liveEarthMarkers: nextConfig.active && nextConfig.showEvents ? get().liveEarthMarkers : [],
+    });
+    if (
+      patch.cloudSource &&
+      patch.cloudSource !== 'ecmwf' &&
+      nextConfig.active &&
+      liveEarthTelemetry.geoSatStatus !== 'live' &&
+      !liveEarthTelemetry.loading
+    ) {
+      void get().refreshLiveEarthData(false);
+    }
+  },
+
+  refreshLiveEarthData: async (force = false) => {
+    const reqId = ++liveEarthRefreshSeq;
+    const sub = computeSubsolarPoint(new Date());
+    set({
+      liveEarthTelemetry: {
+        ...get().liveEarthTelemetry,
+        loading: true,
+        subsolarLat: sub.latDeg,
+        subsolarLon: sub.lonDeg,
+      },
+    });
+
+    const [cloudRes, precipRes, geoImgRes, gibsCapRes, swRes, eventsRes] = await Promise.allSettled([
+      fetchLiveCloudTexture(force),
+      fetchLivePrecipTexture(force),
+      fetchLiveGeoSatImage(force),
+      fetchGibsLatestTimestamps(force),
+      fetchLiveSpaceWeather(),
+      fetchLiveEarthEvents(),
+    ]);
+
+    const cloudGrid = cloudRes.status === 'fulfilled' ? cloudRes.value : null;
+    const cloudTex = cloudGrid?.tex ?? null;
+    const precipTex = precipRes.status === 'fulfilled' ? precipRes.value : null;
+    const geoImg = geoImgRes.status === 'fulfilled' ? geoImgRes.value : null;
+    const gibsTimes =
+      gibsCapRes.status === 'fulfilled'
+        ? gibsCapRes.value
+        : { geoSatTime: null, precipTime: null };
+    const geoBuilt = geoImg
+      ? buildGeoSatTexturesFromImage(geoImg, cloudGrid?.coverGrid128x64 ?? null)
+      : null;
+    const sw =
+      swRes.status === 'fulfilled'
+        ? swRes.value
+        : { kpIndex: null, kpObservedAt: null, ovationTex: null, ovationTime: null };
+    const events = eventsRes.status === 'fulfilled' ? eventsRes.value : [];
+
+    // Discard stale responses if toggled OFF or superseded
+    if (reqId !== liveEarthRefreshSeq || !get().liveEarthConfig.active) {
+      cloudTex?.dispose();
+      precipTex?.dispose();
+      geoBuilt?.maskTex.dispose();
+      geoBuilt?.colorTex.dispose();
+      sw.ovationTex?.dispose();
+      return;
+    }
+
+    const { sceneManager, engine } = get();
+    sceneManager?.setLiveEarthTextures({
+      cloudTex,
+      precipTex,
+      ovationTex: sw.ovationTex,
+      geoSatMaskTex: geoBuilt?.maskTex ?? null,
+      geoSatColorTex: geoBuilt?.colorTex ?? null,
+    });
+    sceneManager?.setLiveEarthEvents(events);
+
+    if (sw.kpIndex !== null && engine) {
+      const liveAuroraVal = kpToAuroraIntensity(sw.kpIndex);
+      for (const b of engine.bodies) {
+        if (b.alive && b.name.includes('地球')) {
+          b.auroraIntensity = liveAuroraVal;
+        }
+      }
+      set({ bodies: engine.getBodySnapshots() });
+    }
+
+    let eventsLatestAt: string | null = null;
+    let eventsLatestMs = -Infinity;
+    for (const ev of events) {
+      const ms = parseUtcTimestampMs(ev.date);
+      if (ms !== null && ms > eventsLatestMs) {
+        eventsLatestMs = ms;
+        eventsLatestAt = ev.date;
+      }
+    }
+
+    const subNow = computeSubsolarPoint(new Date());
+    const cloudsStatus = cloudTex ? 'live' : 'offline';
+    const geoSatStatus = geoBuilt ? 'live' : 'offline';
+    const precipStatus = precipTex ? 'live' : 'offline';
+    const spaceWeatherStatus = sw.kpIndex !== null || sw.ovationTex ? 'live' : 'offline';
+    const eventsStatus = events.length > 0 ? 'live' : 'offline';
+
+    set({
+      liveEarthEvents: events,
+      liveEarthTelemetry: {
+        loading: false,
+        lastUpdatedIso: new Date().toISOString(),
+        cloudsStatus,
+        geoSatStatus,
+        precipStatus,
+        spaceWeatherStatus,
+        eventsStatus,
+        ecmwfObservedAt: cloudGrid?.observedAt ?? null,
+        geoSatObservedAt: gibsTimes.geoSatTime,
+        precipObservedAt: gibsTimes.precipTime,
+        eventsLatestAt,
+        kpIndex: sw.kpIndex,
+        kpObservedAt: sw.kpObservedAt,
+        ovationTime: sw.ovationTime,
+        eventCount: events.length,
+        subsolarLat: subNow.latDeg,
+        subsolarLon: subNow.lonDeg,
+      },
+    });
+
+    const okParts: string[] = [];
+    if (cloudsStatus === 'live') okParts.push('ECMWF 10° 云图');
+    if (geoSatStatus === 'live') okParts.push('向日葵/GOES 卫星云系');
+    if (precipStatus === 'live') okParts.push('IMERG 降水');
+    if (sw.kpIndex !== null) okParts.push(`NOAA Kp ${sw.kpIndex.toFixed(1)}`);
+    if (events.length > 0) okParts.push(`${events.length} 处活跃灾害`);
+
+    if (okParts.length > 0) {
+      get().showToast(`🌐 实时地球已同步：${okParts.join(' · ')}`);
+    } else {
+      get().showToast('⚠️ 在线气象源暂时不可达，已自动回退本地高清离线云图');
+    }
+  },
+
+  probeEarthWeather: async (lat, lon, labelOverride, eventMeta) => {
+    const reqId = ++liveEarthProbeSeq;
+    const { sceneManager } = get();
+    sceneManager?.setEarthProbeCoords({ lat, lon });
+
+    set({
+      earthWeatherProbe: {
+        lat,
+        lon,
+        label: labelOverride ?? `${Math.abs(lat).toFixed(1)}°${lat >= 0 ? 'N' : 'S'}, ${Math.abs(lon).toFixed(1)}°${lon >= 0 ? 'E' : 'W'}`,
+        loading: true,
+        eventTitle: eventMeta?.title,
+        eventCategory: eventMeta?.category,
+      },
+    });
+
+    const result = await fetchPointWeather(lat, lon, labelOverride, eventMeta);
+    if (reqId !== liveEarthProbeSeq || !get().liveEarthConfig.active) return;
+    set({ earthWeatherProbe: result });
+  },
+
+  focusAndProbeEarthLocation: (lat, lon, labelOverride, eventMeta) => {
+    const { sceneManager, engine } = get();
+    if (!sceneManager || !engine) return;
+    const earth = engine.bodies.find((b) => b.alive && b.name.includes('地球'));
+    if (earth) {
+      sceneManager.focusEarthLatLon(lat, lon);
+      set({
+        selectedBodyId: earth.id,
+        focusBodyId: earth.id,
+        cameraMode: 'orbit',
+        cameraTargetName: null,
+      });
+    }
+    void get().probeEarthWeather(lat, lon, labelOverride, eventMeta);
+  },
+
+  clearEarthWeatherProbe: () => {
+    liveEarthProbeSeq++;
+    get().sceneManager?.setEarthProbeCoords(null);
+    set({ earthWeatherProbe: null });
+  },
+
+  setLiveEarthMarkers: (markers) => set({ liveEarthMarkers: markers }),
 
   addDirectorKeyframe: (name) => {
     const { sceneManager, directorKeyframes } = get();

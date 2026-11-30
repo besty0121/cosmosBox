@@ -31,6 +31,9 @@ import {
   DirectorVideoFormat,
   KilonovaEvent,
   LaunchMode,
+  LiveEarthEvent,
+  LiveEarthScreenMarker,
+  LiveEarthVisualConfig,
   ScaleMode,
   ScreenLabel,
   SpawnTemplate,
@@ -38,6 +41,7 @@ import {
   TidalDisruptionEvent,
   Vec3,
 } from '../types/cosmos';
+import { DEFAULT_LIVE_EARTH_CONFIG } from '../services/liveEarthService';
 import {
   AstroPhotoPipeline,
   DEFAULT_ASTRO_SETTINGS,
@@ -116,6 +120,8 @@ export interface SceneCallbacks {
   onWormholeTransitChange?: (
     state: { active: boolean; destinationName: string; phase: 'dive' | 'emerge' } | null
   ) => void;
+  onEarthSurfaceProbe?: (bodyId: string, lat: number, lon: number) => void;
+  onEarthMarkersUpdate?: (markers: LiveEarthScreenMarker[]) => void;
 }
 
 export class SceneManager {
@@ -251,6 +257,8 @@ export class SceneManager {
   private labelTimer = 0;
   private tempProj = new THREE.Vector3();
   private disposed = false;
+  private liveEarthConfig: LiveEarthVisualConfig = { ...DEFAULT_LIVE_EARTH_CONFIG };
+  private lastProjectedEarthMarkers = false;
 
   constructor(container: HTMLElement, engine: SimulationEngine, callbacks: SceneCallbacks) {
     this.container = container;
@@ -1595,6 +1603,52 @@ export class SceneManager {
     this.controls.update();
   }
 
+  public setLiveEarthConfig(config: LiveEarthVisualConfig): void {
+    this.liveEarthConfig = { ...config };
+    this.bodyRenderer.setLiveEarthConfig(config);
+    if (!config.active || !config.showEvents) {
+      if (this.lastProjectedEarthMarkers) {
+        this.lastProjectedEarthMarkers = false;
+        this.callbacks.onEarthMarkersUpdate?.([]);
+      }
+    }
+  }
+
+  public setLiveEarthTextures(
+    bundle: Parameters<BodyRenderer['setLiveEarthTextures']>[0]
+  ): void {
+    this.bodyRenderer.setLiveEarthTextures(bundle);
+  }
+
+  public setLiveEarthEvents(events: LiveEarthEvent[]): void {
+    this.bodyRenderer.setLiveEarthEvents(events);
+  }
+
+  public setEarthProbeCoords(coords: { lat: number; lon: number } | null): void {
+    this.bodyRenderer.setEarthProbeCoords(coords);
+  }
+
+  public focusEarthLatLon(lat: number, lon: number): void {
+    const earth = this.engine.bodies.find((b) => b.alive && b.name.includes('地球'));
+    if (!earth) return;
+
+    this.exitSpecialCameraMode(false);
+    this.focusBodyId = earth.id;
+    this.selectedBodyId = earth.id;
+    this.originMeters = { ...earth.position };
+    this.controls.target.set(0, 0, 0);
+
+    const pt = this.bodyRenderer.getEarthWorldPointForLatLon(earth.id, lat, lon);
+    if (pt) {
+      const outward = pt.surfacePos.clone().sub(pt.center).normalize();
+      const desiredDist = Math.max(pt.radius * 2.95, 2.45);
+      this.camera.position.copy(outward.multiplyScalar(desiredDist));
+      this.controls.update();
+    } else {
+      this.focusOnBody(earth.id, true);
+    }
+  }
+
   public setAndromedaViewPreset(preset: 'earth' | 'face_on' | 'edge_on' | 'core'): void {
     const m31 = this.engine.bodies.find((b) => b.alive && b.galaxyType === 'andromeda');
     if (!m31) return;
@@ -2249,6 +2303,12 @@ export class SceneManager {
         const bodyId = hits[0].object.userData.bodyId as string;
         this.selectedBodyId = bodyId;
         this.callbacks.onSelectBody(bodyId);
+        if (this.liveEarthConfig.active) {
+          const surfaceHit = this.bodyRenderer.getEarthSurfaceHitLatLon(bodyId, this.raycaster);
+          if (surfaceHit) {
+            this.callbacks.onEarthSurfaceProbe?.(bodyId, surfaceHit.lat, surfaceHit.lon);
+          }
+        }
       } else {
         this.selectedBodyId = null;
         this.callbacks.onSelectBody(null);
@@ -2566,6 +2626,17 @@ export class SceneManager {
           });
         }
         this.callbacks.onLabelsUpdate(projected);
+      }
+
+      if (this.liveEarthConfig.active && this.liveEarthConfig.showEvents && !this.astroPhotoActive) {
+        const w = this.container.clientWidth || window.innerWidth;
+        const h = this.container.clientHeight || window.innerHeight;
+        const markers = this.bodyRenderer.projectLiveEarthMarkers(this.camera, w, h);
+        this.lastProjectedEarthMarkers = markers.length > 0;
+        this.callbacks.onEarthMarkersUpdate?.(markers);
+      } else if (this.lastProjectedEarthMarkers) {
+        this.lastProjectedEarthMarkers = false;
+        this.callbacks.onEarthMarkersUpdate?.([]);
       }
     }
 

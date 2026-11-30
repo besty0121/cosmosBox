@@ -1,9 +1,27 @@
 import * as THREE from 'three';
-import { CelestialBody } from '../../types/cosmos';
+import { CelestialBody, LiveEarthEventCategory } from '../../types/cosmos';
 import { AndromedaDiskMaps } from '../AndromedaBaker';
 import { PillarsVolumeMaps } from '../PillarsBaker';
 import { PlanetTextures } from '../TextureAtlas';
 import { GLSL_NOISE_LIB } from './noise';
+
+let fallbackClearTex: THREE.DataTexture | null = null;
+function getFallbackClearTex(): THREE.DataTexture {
+  if (!fallbackClearTex) {
+    fallbackClearTex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 0]), 1, 1, THREE.RGBAFormat);
+    fallbackClearTex.needsUpdate = true;
+  }
+  return fallbackClearTex;
+}
+
+let fallbackWhiteTex: THREE.DataTexture | null = null;
+function getFallbackWhiteTex(): THREE.DataTexture {
+  if (!fallbackWhiteTex) {
+    fallbackWhiteTex = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1, THREE.RGBAFormat);
+    fallbackWhiteTex.needsUpdate = true;
+  }
+  return fallbackWhiteTex;
+}
 
 export const MAX_STAR_LIGHTS = 4;
 export const MAX_OCCLUDERS = 4;
@@ -483,8 +501,81 @@ export function createSolarCoronaMaterial(
 }
 
 // ============================================================================
-// 2. REAL 2K NASA EARTH SHADER (Day + Night City Lights + Specular + Normal + Live Climate)
+// 2. REAL 2K NASA EARTH SHADER (Day + Night City Lights + Specular + Normal + Live Weather)
 // ============================================================================
+
+const EARTH_SPHERE_VERTEX = /* glsl */ `
+varying vec2 vUv;
+varying vec3 vNormalWorld;
+varying vec3 vWorldPos;
+varying vec3 vLocalPos;
+varying vec3 vEastWorld;
+varying vec3 vNorthWorld;
+
+void main() {
+  vUv = uv;
+  vLocalPos = normalize(position);
+  vec4 worldPosition = modelMatrix * vec4(position, 1.0);
+  vWorldPos = worldPosition.xyz;
+  vNormalWorld = normalize(mat3(modelMatrix) * normal);
+  vec3 eastLocal = length(vLocalPos.xz) > 1e-4
+    ? normalize(vec3(vLocalPos.z, 0.0, -vLocalPos.x))
+    : vec3(0.0, 0.0, -1.0);
+  vec3 northLocal = normalize(cross(vLocalPos, eastLocal));
+  vEastWorld = normalize(mat3(modelMatrix) * eastLocal);
+  vNorthWorld = normalize(mat3(modelMatrix) * northLocal);
+  gl_Position = projectionMatrix * viewMatrix * worldPosition;
+}
+`;
+
+const GLSL_EARTH_CLOUD_HELPER = /* glsl */ `
+float sampleEarthCloudDensity(sampler2D cloudMap, vec2 uv, float time, float liveMode) {
+  vec2 cUv = liveMode > 0.5 ? uv : vec2(uv.x - time * 0.0028, uv.y);
+  return texture2D(cloudMap, cUv).r;
+}
+`;
+
+const GLSL_EARTH_LIGHTNING_HELPER = /* glsl */ `
+float earthLightHash(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+float computeEarthLightning(vec2 stormUv, float uTime, float stormPot) {
+  vec2 grid = stormUv * vec2(220.0, 110.0);
+  vec2 cell = floor(grid);
+  vec2 sub = fract(grid);
+
+  float cellRand = earthLightHash(cell);
+  float epochDur = 2.4 + cellRand * 2.6;
+  float tScaled = uTime / epochDur + cellRand * 17.0;
+  float epochIdx = floor(tScaled);
+  float localT = fract(tScaled);
+
+  vec2 eSeed = cell + vec2(epochIdx * 13.7, epochIdx * 29.3);
+  float eHash1 = earthLightHash(eSeed);
+  if (eHash1 < 0.955) return 0.0;
+
+  float eHash2 = earthLightHash(eSeed + vec2(5.2, 1.3));
+  float eHash3 = earthLightHash(eSeed + vec2(9.1, 7.4));
+
+  // Center lies strictly inside [0.30..0.70] with cutoff r=0.28 -> zero square cell clipping
+  vec2 strikeCenter = vec2(0.30 + eHash2 * 0.40, 0.30 + eHash3 * 0.40);
+  float dStrike = length(sub - strikeCenter);
+  if (dStrike >= 0.28) return 0.0;
+
+  float radial = 1.0 - smoothstep(0.0, 0.28, dStrike);
+  float spot = radial * radial * exp(-dStrike * dStrike * 26.0);
+
+  float strikePhase = 0.10 + eHash2 * 0.72;
+  float dtStrike = (localT - strikePhase) * epochDur;
+  float primary = exp(-(dtStrike * dtStrike) / (0.042 * 0.042));
+  float secGate = step(0.45, eHash3);
+  float dtSec = dtStrike - 0.10;
+  float secondary = secGate * 0.65 * exp(-(dtSec * dtSec) / (0.036 * 0.036));
+
+  return (primary + secondary) * spot * stormPot;
+}
+`;
 
 export function createTexturedEarthMaterial(
   body: CelestialBody,
@@ -505,6 +596,15 @@ export function createTexturedEarthMaterial(
       uSpecMap: { value: textures.earthSpecular },
       uNormalMap: { value: textures.earthNormal },
       uCloudMap: { value: textures.earthClouds },
+      uLiveCoverMap: { value: getFallbackClearTex() },
+      uLiveCloudMode: { value: 0.0 },
+      uGeoSatMaskMap: { value: getFallbackClearTex() },
+      uGeoSatColorMap: { value: getFallbackClearTex() },
+      uHasGeoSat: { value: 0.0 },
+      uCloudSourceMode: { value: 0.0 },
+      uPrecipMap: { value: getFallbackClearTex() },
+      uHasPrecipMap: { value: 0.0 },
+      uLightningEnabled: { value: 1.0 },
       uAtmosphereColor: { value: new THREE.Color(body.atmosphereColor || '#5bb2ff') },
       uTemperature: { value: body.temperature },
       uWaterFraction: { value: body.waterFraction },
@@ -520,7 +620,7 @@ export function createTexturedEarthMaterial(
       uOccluderRadii: { value: occluderRadii },
       uOccluderHasAtmo: { value: occluderHasAtmo },
     },
-    vertexShader: TEXTURED_SPHERE_VERTEX,
+    vertexShader: EARTH_SPHERE_VERTEX,
     fragmentShader: /* glsl */ `
       uniform float uTime;
       uniform sampler2D uDayMap;
@@ -528,6 +628,15 @@ export function createTexturedEarthMaterial(
       uniform sampler2D uSpecMap;
       uniform sampler2D uNormalMap;
       uniform sampler2D uCloudMap;
+      uniform sampler2D uLiveCoverMap;
+      uniform float uLiveCloudMode;
+      uniform sampler2D uGeoSatMaskMap;
+      uniform sampler2D uGeoSatColorMap;
+      uniform float uHasGeoSat;
+      uniform float uCloudSourceMode;
+      uniform sampler2D uPrecipMap;
+      uniform float uHasPrecipMap;
+      uniform float uLightningEnabled;
       uniform vec3 uAtmosphereColor;
       uniform float uTemperature;
       uniform float uWaterFraction;
@@ -538,13 +647,34 @@ export function createTexturedEarthMaterial(
       uniform vec3 uStarPositions[${MAX_STAR_LIGHTS}];
       uniform vec3 uStarColors[${MAX_STAR_LIGHTS}];
       ${GLSL_ECLIPSE_HELPER}
+      ${GLSL_EARTH_CLOUD_HELPER}
+      ${GLSL_EARTH_LIGHTNING_HELPER}
 
       varying vec2 vUv;
       varying vec3 vNormalWorld;
       varying vec3 vWorldPos;
       varying vec3 vLocalPos;
+      varying vec3 vEastWorld;
+      varying vec3 vNorthWorld;
 
-      // Fast tangent frame construction from screen-space UV derivatives (exact normal mapping!)
+      // Perturb surface normal with real NASA topography normal map (stronger on continents!)
+      float sampleEarthShadowCover(vec2 uv) {
+        if (uLiveCloudMode < 0.5) {
+          return sampleEarthCloudDensity(uCloudMap, uv, uTime, 0.0);
+        }
+        vec4 cov = texture2D(uLiveCoverMap, uv);
+        float ecmwfCover = clamp(cov.r, 0.0, 1.0);
+        float wisp = texture2D(uCloudMap, vec2(uv.x - uTime * 0.00035, clamp(uv.y, 0.005, 0.995))).r;
+        float loT = mix(0.76, 0.16, ecmwfCover);
+        float ecmwfShadow = smoothstep(loT, loT + 0.34, wisp) * smoothstep(0.03, 0.22, ecmwfCover);
+        if (uCloudSourceMode > 0.5 && uHasGeoSat > 0.5) {
+          vec4 gMask = texture2D(uGeoSatMaskMap, uv);
+          float satShadow = clamp(gMask.r, 0.0, 1.0) * (0.72 + 0.28 * wisp);
+          return mix(ecmwfShadow, satShadow, gMask.g);
+        }
+        return ecmwfShadow;
+      }
+
       vec3 perturbNormal(vec3 baseN, vec3 worldPos, vec2 uv, vec3 mapN, float scale) {
         vec3 dp1 = dFdx(worldPos);
         vec3 dp2 = dFdy(worldPos);
@@ -604,9 +734,18 @@ export function createTexturedEarthMaterial(
           specStrength = mix(specStrength, 0.28, iceMask * freezeFactor);
         }
 
-        // Cloud shadow sampled from real NASA cloud map slightly shifted by wind
-        vec2 cloudUv = vec2(vUv.x - uTime * 0.0028, vUv.y);
-        float cloudShadowSample = texture2D(uCloudMap, cloudUv + vec2(0.0022, 0.0012)).r;
+        // Sun-directional cloud shadow sampled along star-ward UV shift
+        vec2 sunShadowUv = vec2(0.0022, 0.0012);
+        if (uStarCount > 0) {
+          vec3 L0 = normalize(uStarPositions[0] - vWorldPos);
+          float cosLatSafe = max(0.35, length(vLocalPos.xz));
+          sunShadowUv = vec2(
+            dot(L0, vEastWorld) * (0.0036 / cosLatSafe),
+            dot(L0, vNorthWorld) * 0.0032
+          );
+        }
+        float cloudBase = sampleEarthShadowCover(vUv);
+        float cloudShadowSample = sampleEarthShadowCover(vUv + sunShadowUv);
         float cloudShadow = 1.0 - cloudShadowSample * clamp(uAtmosphere * 0.42, 0.0, 0.48) * (1.0 - lavaFactor);
 
         // Multi-star physical lighting + realistic GGX ocean sun-glint + Rayleigh sunset terminator
@@ -646,10 +785,30 @@ export function createTexturedEarthMaterial(
 
         // Real NASA Black Marble night-side city lights (fades out if Earth freezes or boils uninhabitable!)
         vec3 emissive = vec3(0.0);
-        float nightMask = pow(1.0 - maxDayLight, 1.8);
+        float nightMask = pow(max(1e-4, 1.0 - maxDayLight), 1.8);
         float habitableCities = (1.0 - freezeFactor * 0.9) * (1.0 - boilFactor * 0.95) * (1.0 - lavaFactor);
         if (habitableCities > 0.02) {
           emissive += nightLights * vec3(1.35, 1.05, 0.68) * nightMask * habitableCities * 1.35;
+        }
+
+        // Night-side convective thunderstorm lightning flashes (sporadic circular bursts in heavy rain cores)
+        if (uLightningEnabled > 0.5 && nightMask > 0.28 && uAtmosphere > 0.25 && lavaFactor < 0.1 && freezeFactor < 0.6) {
+          vec2 stormUv = uLiveCloudMode > 0.5 ? vUv : vec2(vUv.x - uTime * 0.0028, vUv.y);
+          float stormPot = 0.0;
+          if (uHasPrecipMap > 0.5) {
+            vec4 pr = texture2D(uPrecipMap, vUv);
+            float convBelt = 1.0 - smoothstep(0.55, 0.78, lat);
+            float heavyRain = smoothstep(0.35, 0.72, pr.a) * smoothstep(0.55, 1.15, pr.r + pr.g * 0.5);
+            stormPot = heavyRain * convBelt;
+          } else {
+            float offBelt = 1.0 - smoothstep(0.42, 0.68, lat);
+            stormPot = smoothstep(0.78, 0.94, cloudBase) * offBelt;
+          }
+          if (stormPot > 0.04) {
+            float bolt = computeEarthLightning(stormUv, uTime, stormPot);
+            float gate = smoothstep(0.28, 0.75, nightMask) * smoothstep(0.25, 0.65, uAtmosphere) * (1.0 - smoothstep(0.35, 0.75, freezeFactor));
+            emissive += vec3(0.72, 0.88, 1.45) * bolt * gate * 1.15;
+          }
         }
 
         // Whisper-subtle emerald-green downward auroral bounce glow on night clouds/snow (never paints the globe green!)
@@ -704,6 +863,16 @@ export function createCloudLayerMaterial(
     uniforms: {
       uTime: { value: 0 },
       uCloudMap: { value: textures.earthClouds },
+      uLiveCoverMap: { value: getFallbackClearTex() },
+      uLiveCloudMode: { value: 0.0 },
+      uGeoSatMaskMap: { value: getFallbackClearTex() },
+      uGeoSatColorMap: { value: getFallbackClearTex() },
+      uHasGeoSat: { value: 0.0 },
+      uCloudSourceMode: { value: 0.0 },
+      uPrecipMap: { value: getFallbackClearTex() },
+      uHasPrecipMap: { value: 0.0 },
+      uShowPrecipOverlay: { value: 0.0 },
+      uLightningEnabled: { value: 1.0 },
       uAtmosphere: { value: body.atmosphereDensity },
       uTemperature: { value: body.temperature },
       uStarCount: { value: 1 },
@@ -715,45 +884,203 @@ export function createCloudLayerMaterial(
       uOccluderRadii: { value: occluderRadii },
       uOccluderHasAtmo: { value: occluderHasAtmo },
     },
-    vertexShader: TEXTURED_SPHERE_VERTEX,
+    vertexShader: EARTH_SPHERE_VERTEX,
     fragmentShader: /* glsl */ `
       uniform float uTime;
       uniform sampler2D uCloudMap;
+      uniform sampler2D uLiveCoverMap;
+      uniform float uLiveCloudMode;
+      uniform sampler2D uGeoSatMaskMap;
+      uniform sampler2D uGeoSatColorMap;
+      uniform float uHasGeoSat;
+      uniform float uCloudSourceMode;
+      uniform sampler2D uPrecipMap;
+      uniform float uHasPrecipMap;
+      uniform float uShowPrecipOverlay;
+      uniform float uLightningEnabled;
       uniform float uAtmosphere;
       uniform float uTemperature;
       uniform int uStarCount;
       uniform vec3 uStarPositions[${MAX_STAR_LIGHTS}];
       uniform vec3 uStarColors[${MAX_STAR_LIGHTS}];
+      ${GLSL_NOISE_LIB}
       ${GLSL_ECLIPSE_HELPER}
+      ${GLSL_EARTH_CLOUD_HELPER}
+      ${GLSL_EARTH_LIGHTNING_HELPER}
 
       varying vec2 vUv;
       varying vec3 vNormalWorld;
       varying vec3 vWorldPos;
+      varying vec3 vLocalPos;
+      varying vec3 vEastWorld;
+      varying vec3 vNorthWorld;
 
       void main() {
         vec3 N = normalize(vNormalWorld);
-        vec2 uv = vec2(vUv.x - uTime * 0.0028, vUv.y);
-        float c = texture2D(uCloudMap, uv).r;
+        vec4 precipSample = uHasPrecipMap > 0.5 ? texture2D(uPrecipMap, vUv) : vec4(0.0);
+        float hasPrecipVis = (uShowPrecipOverlay > 0.5 && uHasPrecipMap > 0.5)
+          ? smoothstep(0.04, 0.18, precipSample.a)
+          : 0.0;
+
+        float c = 0.0;
+        vec3 cloudN = N;
+        float geoSatMaskVis = 0.0;
+        float geoSatChroma = 0.0;
+        vec4 geoSatColor = vec4(0.0);
+
+        if (uLiveCloudMode < 0.5) {
+          c = sampleEarthCloudDensity(uCloudMap, vUv, uTime, 0.0);
+          float cE = sampleEarthCloudDensity(uCloudMap, vUv + vec2(0.00075, 0.0), uTime, 0.0);
+          float cW = sampleEarthCloudDensity(uCloudMap, vUv - vec2(0.00075, 0.0), uTime, 0.0);
+          float cN = sampleEarthCloudDensity(uCloudMap, vUv + vec2(0.0, 0.0014), uTime, 0.0);
+          float cS = sampleEarthCloudDensity(uCloudMap, vUv - vec2(0.0, 0.0014), uTime, 0.0);
+          cloudN = normalize(N - vEastWorld * ((cE - cW) * 1.45) - vNorthWorld * ((cN - cS) * 1.45));
+        } else {
+          vec4 cov = texture2D(uLiveCoverMap, vUv);
+          float totalCov = cov.r;
+          float lowCov = cov.g;
+          float highCov = cov.a;
+          float targetCover = clamp(totalCov, 0.0, 1.0);
+
+          float satCov = 0.0;
+          float diskMask = 0.0;
+          if (uCloudSourceMode > 0.5 && uHasGeoSat > 0.5) {
+            vec4 gMask = texture2D(uGeoSatMaskMap, vUv);
+            satCov = gMask.r;
+            diskMask = gMask.g;
+            geoSatChroma = gMask.b;
+            geoSatMaskVis = diskMask;
+          }
+
+          float effCover = mix(targetCover, satCov, diskMask);
+          if (effCover < 0.020 && hasPrecipVis < 0.015) discard;
+
+          if (diskMask > 0.005 && uCloudSourceMode > 1.5) {
+            geoSatColor = texture2D(uGeoSatColorMap, vUv);
+          }
+
+          // Unified volumetric 3D sphere-space curl-warped cumulus + ultra-fine wisps + NASA 2K microstructure
+          // (tighter warp inside GeoSat disks keeps satellite fronts crisp while feathering edges naturally)
+          vec3 p3 = normalize(vLocalPos);
+          vec3 warp = vec3(
+            snoise(p3 * 3.8 + vec3(uTime * 0.0018, 0.0, 0.0)),
+            snoise(p3 * 3.8 + vec3(4.2, -uTime * 0.0014, 1.7)),
+            snoise(p3 * 3.8 + vec3(-2.1, 3.3, uTime * 0.0018))
+          );
+          float warpAmp = mix(0.13, 0.055, diskMask);
+          vec3 pWarped = p3 + warp * warpAmp;
+          float macroSwirl = 0.5 + 0.5 * fbm3(pWarped * 4.8);
+          float fineCumulus = 0.5 + 0.5 * fbm3(pWarped * 13.5 + warp * 0.4);
+          float ultraFine = 0.5 + 0.5 * fbm3(pWarped * 28.0 - warp * 0.6);
+          float uvWarpX = mix(0.022, 0.010, diskMask);
+          float uvWarpY = mix(0.014, 0.006, diskMask);
+          vec2 wispUv = vec2(
+            vUv.x + warp.x * uvWarpX - uTime * 0.00035,
+            clamp(vUv.y + warp.y * uvWarpY, 0.005, 0.995)
+          );
+          float nasaWisp = texture2D(uCloudMap, wispUv).r;
+          float detailField = clamp(
+            macroSwirl * mix(0.36, 0.22, diskMask)
+              + fineCumulus * mix(0.30, 0.38, diskMask)
+              + ultraFine * mix(0.14, 0.20, diskMask)
+              + nasaWisp * 0.20,
+            0.0,
+            1.0
+          );
+
+          float lowThresh = mix(0.80, 0.14, effCover);
+          float highThresh = lowThresh + mix(0.32, 0.52, clamp(highCov, 0.0, 1.0));
+          float densityCap = mix(
+            0.54,
+            0.90,
+            clamp(mix(lowCov, satCov, diskMask) * 0.75 + effCover * 0.35, 0.0, 1.0)
+          );
+          c = smoothstep(lowThresh, highThresh, detailField) * smoothstep(0.03, 0.22, effCover) * densityCap;
+
+          vec3 eLocal = length(p3.xz) > 1e-4 ? normalize(vec3(p3.z, 0.0, -p3.x)) : vec3(0.0, 0.0, -1.0);
+          vec3 nLocal = normalize(cross(p3, eLocal));
+          float h0 = fbm3(pWarped * 8.5);
+          float hE = fbm3((pWarped + eLocal * 0.016) * 8.5);
+          float hN = fbm3((pWarped + nLocal * 0.016) * 8.5);
+          float dE = (hE - h0) * 1.15;
+          float dN = (hN - h0) * 1.15;
+          if (diskMask > 0.01) {
+            float sE = texture2D(uGeoSatMaskMap, vUv + vec2(0.0020, 0.0)).r;
+            float sW = texture2D(uGeoSatMaskMap, vUv - vec2(0.0020, 0.0)).r;
+            float sN = texture2D(uGeoSatMaskMap, vec2(vUv.x, clamp(vUv.y + 0.0040, 0.002, 0.998))).r;
+            float sS = texture2D(uGeoSatMaskMap, vec2(vUv.x, clamp(vUv.y - 0.0040, 0.002, 0.998))).r;
+            dE += (sE - sW) * 0.35 * diskMask;
+            dN += (sN - sS) * 0.35 * diskMask;
+          }
+          cloudN = normalize(N - vEastWorld * dE - vNorthWorld * dN);
+        }
 
         float heatBurnOff = 1.0 - smoothstep(780.0, 1150.0, uTemperature);
-        float alpha = smoothstep(0.14, 0.85, c) * clamp(uAtmosphere * 0.86, 0.0, 0.94) * heatBurnOff;
+        float irThermalVis = (uLiveCloudMode > 0.5 && uCloudSourceMode > 1.5 && geoSatMaskVis > 0.01)
+          ? clamp(geoSatChroma * 0.92 + smoothstep(0.18, 0.72, c) * 0.35, 0.0, 0.94)
+          : 0.0;
+        float alphaField = clamp(max(c, irThermalVis * 0.65), 0.0, 1.0);
+        float baseAlpha = pow(max(1e-4, alphaField), 0.92) * smoothstep(0.015, 0.09, alphaField) * clamp(uAtmosphere * 0.90, 0.0, 0.94);
+        float alpha = max(baseAlpha, hasPrecipVis * 0.88) * heatBurnOff;
         if (alpha < 0.015) discard;
 
         vec3 cloudBase = vec3(0.96, 0.98, 1.0);
         vec3 lit = cloudBase * 0.01;
+        float maxDay = 0.0;
         for (int i = 0; i < ${MAX_STAR_LIGHTS}; i++) {
           if (i >= uStarCount) break;
           vec3 L = normalize(uStarPositions[i] - vWorldPos);
           float ndl = dot(N, L);
-          float diff = clamp((ndl + 0.14) / 1.14, 0.0, 1.0);
+          maxDay = max(maxDay, smoothstep(-0.14, 0.22, ndl));
+          float horizonMask = smoothstep(-0.14, 0.16, ndl);
+          float bumpDiff = clamp((dot(cloudN, L) + 0.16) / 1.16, 0.0, 1.0);
+          vec3 cloudShade = mix(vec3(0.74, 0.80, 0.89), cloudBase, smoothstep(0.10, 0.86, bumpDiff));
+          float diff = clamp((ndl + 0.14) / 1.14, 0.0, 1.0) * horizonMask;
           // Warm sunset glow on high cloud tops along the twilight terminator
           float sunset = exp(-pow((ndl - 0.02) * 8.5, 2.0));
-          vec3 tinted = mix(cloudBase, vec3(1.0, 0.52, 0.24), sunset * 0.52);
+          vec3 tinted = mix(cloudShade, vec3(1.0, 0.52, 0.24), sunset * 0.52);
           vec3 eclipse = computeEclipseTransmit(vWorldPos, uStarPositions[i], uStarRadii[i]);
           lit += tinted * diff * uStarColors[i] * eclipse * 1.18;
         }
         if (uStarCount == 0) {
-          lit = cloudBase * max(dot(N, normalize(vec3(1.0, 0.55, 0.75))), 0.15);
+          vec3 defaultL = normalize(vec3(1.0, 0.55, 0.75));
+          float bDiff = clamp((dot(cloudN, defaultL) + 0.16) / 1.16, 0.15, 1.0);
+          lit = mix(vec3(0.74, 0.80, 0.89), cloudBase, bDiff) * max(dot(N, defaultL), 0.15);
+          maxDay = 1.0;
+        }
+
+        if (uLiveCloudMode > 0.5 && uCloudSourceMode > 1.5 && geoSatMaskVis > 0.01) {
+          vec3 irCol = mix(vec3(0.78, 0.88, 1.0), geoSatColor.rgb, smoothstep(0.06, 0.34, geoSatChroma + 0.15));
+          vec3 irLit = irCol * mix(0.46, 1.08, maxDay);
+          float irMix = geoSatMaskVis * clamp(0.45 + geoSatChroma * 0.55, 0.0, 0.96);
+          lit = mix(lit, irLit, irMix);
+        }
+
+        if (hasPrecipVis > 0.01) {
+          vec3 radarCol = precipSample.rgb * mix(0.82, 1.12, maxDay);
+          lit = mix(lit, radarCol, hasPrecipVis * 0.88);
+        }
+
+        // Night-side thunderstorm anvil illumination (illuminates actual cloud tops only)
+        float nightMask = pow(max(1e-4, 1.0 - maxDay), 1.8);
+        if (uLightningEnabled > 0.5 && nightMask > 0.28 && uAtmosphere > 0.25) {
+          float lat = abs(vLocalPos.y);
+          vec2 stormUv = uLiveCloudMode > 0.5 ? vUv : vec2(vUv.x - uTime * 0.0028, vUv.y);
+          float stormPot = 0.0;
+          if (uHasPrecipMap > 0.5) {
+            float convBelt = 1.0 - smoothstep(0.55, 0.78, lat);
+            float heavyRain = smoothstep(0.35, 0.72, precipSample.a) * smoothstep(0.55, 1.15, precipSample.r + precipSample.g * 0.5);
+            stormPot = heavyRain * convBelt;
+          } else {
+            float offBelt = 1.0 - smoothstep(0.42, 0.68, lat);
+            stormPot = smoothstep(0.78, 0.94, c) * offBelt;
+          }
+          if (stormPot > 0.04) {
+            float bolt = computeEarthLightning(stormUv, uTime, stormPot);
+            float anvilMask = smoothstep(0.08, 0.55, c);
+            float gate = smoothstep(0.28, 0.75, nightMask) * anvilMask;
+            lit += vec3(0.68, 0.86, 1.35) * bolt * gate * 0.95;
+          }
         }
 
         gl_FragColor = vec4(lit, alpha);
@@ -1794,6 +2121,8 @@ export function createEarthAuroraMaterial(body: CelestialBody): THREE.ShaderMate
       uHasStar: { value: 1.0 },
       uSunDirLocal: { value: new THREE.Vector3(1, 0, 0) },
       uInvModelMatrix: { value: new THREE.Matrix4() },
+      uOvationMap: { value: getFallbackWhiteTex() },
+      uHasOvation: { value: 0.0 },
     },
     vertexShader: /* glsl */ `
       varying vec3 vWorldPos;
@@ -1811,6 +2140,8 @@ export function createEarthAuroraMaterial(body: CelestialBody): THREE.ShaderMate
       uniform float uHasStar;
       uniform vec3 uSunDirLocal;
       uniform mat4 uInvModelMatrix;
+      uniform sampler2D uOvationMap;
+      uniform float uHasOvation;
 
       varying vec3 vWorldPos;
 
@@ -1915,6 +2246,13 @@ export function createEarthAuroraMaterial(body: CelestialBody): THREE.ShaderMate
               float ovalMid = 0.28 + nightMask * 0.065 + storm * 0.105;
               float ovalWidth = 0.115 + nightMask * 0.045 + storm * 0.055;
               float zoneMask = exp(-pow((colat - ovalMid) / ovalWidth, 2.0));
+
+              if (uHasOvation > 0.5) {
+                float ovLonU = fract(atan(-uDir.z, uDir.x) / 6.2831853 + 0.5);
+                float ovLatV = asin(clamp(uDir.y, -1.0, 1.0)) / 3.14159265 + 0.5;
+                float ovProb = texture2D(uOvationMap, vec2(ovLonU, ovLatV)).r;
+                zoneMask *= mix(0.35, 1.45, smoothstep(0.03, 0.36, ovProb));
+              }
 
               if (zoneMask > 0.03) {
                 // Seamless magnetic tangent-plane coordinates; slight inward flare follows dipole B-field lines!
@@ -4120,5 +4458,106 @@ export function createWormholeMaterial(
     side: THREE.BackSide,
     transparent: true,
     depthWrite: false,
+  });
+}
+
+// ============================================================================
+// LIVE EARTH WEATHER MARKER & PROBE PIN SHADERS
+// ============================================================================
+
+export function createEarthEventMarkerMaterial(
+  category: LiveEarthEventCategory,
+  spinSign = 1
+): THREE.ShaderMaterial {
+  const mode = category === 'severeStorms' ? 0 : category === 'volcanoes' ? 1 : 2;
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uMode: { value: mode },
+      uSpinSign: { value: spinSign },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uMode;
+      uniform float uSpinSign;
+      varying vec2 vUv;
+
+      void main() {
+        vec2 p = vUv * 2.0 - 1.0;
+        float r = length(p);
+        if (r > 1.0) discard;
+
+        if (uMode < 0.5) {
+          // Animated Coriolis tropical cyclone spiral arms
+          float ang = atan(p.y, p.x);
+          float swirl = 0.5 + 0.5 * sin(ang * 3.0 + r * 11.0 * uSpinSign - uTime * 2.6 * uSpinSign);
+          float armMask = smoothstep(0.16, 0.92, swirl);
+          float eyeHole = smoothstep(0.11, 0.22, r);
+          float outerFade = 1.0 - smoothstep(0.55, 1.0, r);
+          float ring = exp(-pow((r - 0.25) / 0.07, 2.0)) * 0.85;
+          float alpha = clamp((armMask * eyeHole * outerFade * 0.78 + ring * 0.55), 0.0, 0.92);
+          if (alpha < 0.015) discard;
+          vec3 col = mix(vec3(0.45, 0.90, 1.15), vec3(0.96, 0.99, 1.0), clamp(swirl * 0.65 + ring, 0.0, 1.0));
+          gl_FragColor = vec4(col, alpha);
+        } else {
+          // Pulsing magma (volcano) or amber (wildfire) hotspot ring
+          float pulse = fract(uTime * 0.55);
+          float wave = exp(-pow((r - mix(0.22, 0.92, pulse)) / 0.075, 2.0)) * (1.0 - pulse);
+          float core = exp(-r * r * 18.0);
+          float alpha = clamp(core * 0.95 + wave * 0.75, 0.0, 0.95);
+          if (alpha < 0.015) discard;
+          vec3 col = uMode < 1.5 ? vec3(1.25, 0.36, 0.14) : vec3(1.15, 0.72, 0.22);
+          gl_FragColor = vec4(col, alpha);
+        }
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+}
+
+export function createEarthProbePinMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      varying vec2 vUv;
+
+      void main() {
+        vec2 p = vUv * 2.0 - 1.0;
+        float r = length(p);
+        if (r > 1.0) discard;
+
+        float pulse = fract(uTime * 0.7);
+        float ring = exp(-pow((r - 0.52) / 0.06, 2.0));
+        float ping = exp(-pow((r - mix(0.28, 0.94, pulse)) / 0.055, 2.0)) * (1.0 - pulse);
+        float dotCore = exp(-r * r * 28.0);
+        float alpha = clamp(dotCore + ring * 0.9 + ping * 0.7, 0.0, 0.98);
+        if (alpha < 0.015) discard;
+
+        vec3 col = mix(vec3(0.36, 0.88, 1.1), vec3(0.95, 1.0, 1.0), dotCore);
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
   });
 }

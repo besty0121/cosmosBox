@@ -1,6 +1,20 @@
 import * as THREE from 'three';
 import { AU, L_SUN, M_SUN, METERS_TO_SCENE, R_EARTH, R_SUN } from '../physics/constants';
-import { CelestialBody, CmeWave, ScaleMode, Vec3 } from '../types/cosmos';
+import {
+  computeLiveEarthOrientation,
+  DEFAULT_LIVE_EARTH_CONFIG,
+  latLonToLocalUnit,
+  localPointToLatLon,
+} from '../services/liveEarthService';
+import {
+  CelestialBody,
+  CmeWave,
+  LiveEarthEvent,
+  LiveEarthScreenMarker,
+  LiveEarthVisualConfig,
+  ScaleMode,
+  Vec3,
+} from '../types/cosmos';
 import {
   createAndromedaStarsMaterial,
   createAndromedaVolumeMaterial,
@@ -13,6 +27,8 @@ import {
   createDwarfEllipticalMaterial,
   createDwarfEllipticalStarsMaterial,
   createEarthAuroraMaterial,
+  createEarthEventMarkerMaterial,
+  createEarthProbePinMaterial,
   createGravitationalLensMaterial,
   createIoSurfaceMaterial,
   createJupiterAuroraMaterial,
@@ -45,6 +61,7 @@ const SHARED_BH_VOLUME_GEO = new THREE.SphereGeometry(15.0, 36, 24);
 const SHARED_WORMHOLE_GEO = new THREE.SphereGeometry(7.5, 48, 36);
 const SHARED_PICK_GEO = new THREE.SphereGeometry(1, 10, 8);
 const SHARED_CORONA_GEO = new THREE.PlaneGeometry(1, 1);
+const SHARED_EARTH_MARKER_GEO = new THREE.PlaneGeometry(1, 1);
 const MAX_TRAIL_VERTS = 360;
 
 // High-detail irregular bilobed Rosetta-67P-inspired craggy comet nucleus geometry (NOT a smooth marble!)
@@ -660,6 +677,9 @@ export interface BodyVisual {
   cloudMesh?: THREE.Mesh;
   atmosphereMesh?: THREE.Mesh;
   auroraMesh?: THREE.Mesh;
+  earthWeatherGroup?: THREE.Group;
+  earthEventMeshes?: THREE.Mesh[];
+  earthProbePinMesh?: THREE.Mesh;
   jupiterAuroraMesh?: THREE.Mesh;
   lensVolume?: THREE.Mesh;
   sourceGalaxyGroup?: THREE.Group;
@@ -767,6 +787,19 @@ export class BodyRenderer {
   private bodyLookup = new Map<string, CelestialBody>();
   private transitWormholeId: string | null = null;
   private transitWormholeBoost = 0;
+  private liveEarthConfig: LiveEarthVisualConfig = { ...DEFAULT_LIVE_EARTH_CONFIG };
+  private liveCloudTex: THREE.Texture | null = null;
+  private livePrecipTex: THREE.Texture | null = null;
+  private liveOvationTex: THREE.Texture | null = null;
+  private liveGeoSatMaskTex: THREE.Texture | null = null;
+  private liveGeoSatColorTex: THREE.Texture | null = null;
+  private liveEarthEvents: LiveEarthEvent[] = [];
+  private earthProbeCoords: { lat: number; lon: number } | null = null;
+  private tempSunDir = new THREE.Vector3();
+  private tempLocalHit = new THREE.Vector3();
+  private tempWorldOut = new THREE.Vector3();
+  private tempCamDir = new THREE.Vector3();
+  private tempProjMarker = new THREE.Vector3();
 
   constructor(scene: THREE.Scene, textures: PlanetTextures) {
     this.scene = scene;
@@ -852,6 +885,197 @@ export class BodyRenderer {
   public setWormholeTransitState(bodyId: string | null, boost: number): void {
     this.transitWormholeId = bodyId;
     this.transitWormholeBoost = boost;
+  }
+
+  private swapLiveTex(
+    current: THREE.Texture | null,
+    next: THREE.Texture | null
+  ): THREE.Texture | null {
+    if (current && current !== next) {
+      current.dispose();
+    }
+    return next;
+  }
+
+  public setLiveEarthConfig(config: LiveEarthVisualConfig): void {
+    this.liveEarthConfig = { ...config };
+  }
+
+  public setLiveEarthTextures(bundle: {
+    cloudTex: THREE.Texture | null;
+    precipTex: THREE.Texture | null;
+    ovationTex: THREE.Texture | null;
+    geoSatMaskTex?: THREE.Texture | null;
+    geoSatColorTex?: THREE.Texture | null;
+  }): void {
+    this.liveCloudTex = this.swapLiveTex(this.liveCloudTex, bundle.cloudTex);
+    this.livePrecipTex = this.swapLiveTex(this.livePrecipTex, bundle.precipTex);
+    this.liveOvationTex = this.swapLiveTex(this.liveOvationTex, bundle.ovationTex);
+    this.liveGeoSatMaskTex = this.swapLiveTex(this.liveGeoSatMaskTex, bundle.geoSatMaskTex ?? null);
+    this.liveGeoSatColorTex = this.swapLiveTex(this.liveGeoSatColorTex, bundle.geoSatColorTex ?? null);
+  }
+
+  private getLiveCloudUniformState(): {
+    cloudSourceMode: number;
+    hasGeoSat: number;
+    useLiveClouds: number;
+  } {
+    const cloudSourceMode =
+      this.liveEarthConfig.cloudSource === 'geo_sat_ir'
+        ? 2.0
+        : this.liveEarthConfig.cloudSource === 'geo_sat'
+          ? 1.0
+          : 0.0;
+    const hasGeoSat =
+      this.liveEarthConfig.active &&
+      this.liveGeoSatMaskTex !== null &&
+      this.liveGeoSatColorTex !== null
+        ? 1.0
+        : 0.0;
+    const useLiveClouds =
+      this.liveEarthConfig.active &&
+      (this.liveCloudTex !== null || (cloudSourceMode > 0.5 && this.liveGeoSatMaskTex !== null))
+        ? 1.0
+        : 0.0;
+    return { cloudSourceMode, hasGeoSat, useLiveClouds };
+  }
+
+  public setLiveEarthEvents(events: LiveEarthEvent[]): void {
+    this.liveEarthEvents = events;
+    for (const vis of this.visuals.values()) {
+      if (vis.earthWeatherGroup) {
+        this.rebuildEarthEventMeshes(vis);
+      }
+    }
+  }
+
+  public setEarthProbeCoords(coords: { lat: number; lon: number } | null): void {
+    this.earthProbeCoords = coords ? { ...coords } : null;
+    for (const vis of this.visuals.values()) {
+      if (vis.earthProbePinMesh) {
+        this.applyProbePinPlacement(vis.earthProbePinMesh);
+      }
+    }
+  }
+
+  private orientEarthQuad(mesh: THREE.Mesh, lat: number, lon: number, radius: number, size: number): void {
+    const unit = latLonToLocalUnit(lat, lon, new THREE.Vector3());
+    mesh.position.copy(unit).multiplyScalar(radius);
+    mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), unit);
+    mesh.scale.setScalar(size);
+  }
+
+  private applyProbePinPlacement(pinMesh: THREE.Mesh): void {
+    if (!this.earthProbeCoords) {
+      pinMesh.visible = false;
+      return;
+    }
+    pinMesh.visible = true;
+    this.orientEarthQuad(pinMesh, this.earthProbeCoords.lat, this.earthProbeCoords.lon, 1.019, 0.14);
+  }
+
+  private rebuildEarthEventMeshes(vis: BodyVisual): void {
+    if (!vis.earthWeatherGroup) return;
+    if (vis.earthEventMeshes) {
+      for (const m of vis.earthEventMeshes) {
+        vis.earthWeatherGroup.remove(m);
+        (m.material as THREE.Material).dispose();
+      }
+    }
+    vis.earthEventMeshes = [];
+    for (const ev of this.liveEarthEvents) {
+      const spinSign = ev.lat >= 0 ? 1 : -1;
+      const mat = createEarthEventMarkerMaterial(ev.category, spinSign);
+      const mesh = new THREE.Mesh(SHARED_EARTH_MARKER_GEO, mat);
+      mesh.renderOrder = 6;
+      const size = ev.category === 'severeStorms' ? 0.21 : 0.125;
+      this.orientEarthQuad(mesh, ev.lat, ev.lon, 1.016, size);
+      vis.earthWeatherGroup.add(mesh);
+      vis.earthEventMeshes.push(mesh);
+    }
+  }
+
+  public getEarthSurfaceHitLatLon(
+    bodyId: string,
+    raycaster: THREE.Raycaster
+  ): { lat: number; lon: number } | null {
+    const vis = this.visuals.get(bodyId);
+    if (!vis || !vis.cloudMesh) return null;
+    vis.surfaceMesh.updateMatrixWorld(true);
+    const hits = raycaster.intersectObject(vis.surfaceMesh, false);
+    if (hits.length === 0) return null;
+    this.tempLocalHit.copy(hits[0].point);
+    vis.surfaceMesh.worldToLocal(this.tempLocalHit);
+    this.tempLocalHit.normalize();
+    return localPointToLatLon(this.tempLocalHit);
+  }
+
+  public getEarthWorldPointForLatLon(
+    bodyId: string,
+    lat: number,
+    lon: number
+  ): { center: THREE.Vector3; surfacePos: THREE.Vector3; radius: number } | null {
+    const vis = this.visuals.get(bodyId);
+    if (!vis || !vis.cloudMesh) return null;
+    vis.surfaceMesh.updateMatrixWorld(true);
+    latLonToLocalUnit(lat, lon, this.tempLocalHit);
+    const surfacePos = this.tempLocalHit.clone().applyMatrix4(vis.surfaceMesh.matrixWorld);
+    return {
+      center: vis.renderedPos.clone(),
+      surfacePos,
+      radius: vis.renderedRadius,
+    };
+  }
+
+  public projectLiveEarthMarkers(
+    camera: THREE.PerspectiveCamera,
+    width: number,
+    height: number
+  ): LiveEarthScreenMarker[] {
+    if (!this.liveEarthConfig.active || !this.liveEarthConfig.showEvents || this.liveEarthEvents.length === 0) {
+      return [];
+    }
+    let earthVis: BodyVisual | null = null;
+    for (const vis of this.visuals.values()) {
+      if (vis.cloudMesh) {
+        earthVis = vis;
+        break;
+      }
+    }
+    if (!earthVis) return [];
+
+    earthVis.surfaceMesh.updateMatrixWorld(true);
+    const markers: LiveEarthScreenMarker[] = [];
+
+    for (const ev of this.liveEarthEvents) {
+      latLonToLocalUnit(ev.lat, ev.lon, this.tempLocalHit);
+      this.tempProjMarker.copy(this.tempLocalHit).multiplyScalar(1.018).applyMatrix4(earthVis.surfaceMesh.matrixWorld);
+      this.tempWorldOut.subVectors(this.tempProjMarker, earthVis.renderedPos).normalize();
+      this.tempCamDir.subVectors(camera.position, this.tempProjMarker).normalize();
+      if (this.tempWorldOut.dot(this.tempCamDir) <= 0.14) continue;
+
+      this.tempProjMarker.project(camera);
+      if (this.tempProjMarker.z < -1 || this.tempProjMarker.z > 1) continue;
+      const sx = (this.tempProjMarker.x * 0.5 + 0.5) * width;
+      const sy = (-this.tempProjMarker.y * 0.5 + 0.5) * height;
+      if (sx < 16 || sx > width - 16 || sy < 16 || sy > height - 16) continue;
+
+      const overlaps = markers.some(
+        (m) => Math.abs(m.x - sx) < 125 && Math.abs(m.y - sy) < 28
+      );
+      if (overlaps) continue;
+
+      markers.push({
+        id: ev.id,
+        title: ev.title,
+        category: ev.category,
+        lat: ev.lat,
+        lon: ev.lon,
+        x: sx,
+        y: sy,
+      });
+    }
+    return markers;
   }
 
   public sync(
@@ -990,23 +1214,94 @@ export class BodyRenderer {
       }
 
       vis.root.position.copy(vis.renderedPos);
-      vis.tiltGroup.rotation.z = body.axialTilt;
-      vis.surfaceMesh.rotation.y = body.rotationAngle;
 
       const r = vis.renderedRadius;
       vis.surfaceMesh.scale.setScalar(r);
 
-      this.tempNormal.set(0, 1, 0).applyEuler(vis.tiltGroup.rotation).normalize();
+      let earthRotY = body.rotationAngle;
+      if (vis.cloudMesh) {
+        if (this.liveEarthConfig.active && this.liveEarthConfig.utcSync && starCount > 0) {
+          this.tempSunDir.subVectors(this.starPosPool[0], vis.renderedPos).normalize();
+          const { tiltQuat, rotY } = computeLiveEarthOrientation(new Date(), this.tempSunDir);
+          vis.tiltGroup.quaternion.copy(tiltQuat);
+          earthRotY = rotY;
+        } else {
+          vis.tiltGroup.quaternion.identity();
+          vis.tiltGroup.rotation.z = body.axialTilt;
+        }
+        vis.surfaceMesh.rotation.y = earthRotY;
+
+        if (vis.surfaceMaterial instanceof THREE.ShaderMaterial) {
+          const su = vis.surfaceMaterial.uniforms;
+          const lc = this.getLiveCloudUniformState();
+          if (su.uCloudMap) su.uCloudMap.value = this.textures.earthClouds;
+          if (su.uLiveCoverMap && this.liveCloudTex) su.uLiveCoverMap.value = this.liveCloudTex;
+          if (su.uLiveCloudMode) su.uLiveCloudMode.value = lc.useLiveClouds;
+          if (su.uGeoSatMaskMap && this.liveGeoSatMaskTex) su.uGeoSatMaskMap.value = this.liveGeoSatMaskTex;
+          if (su.uGeoSatColorMap && this.liveGeoSatColorTex) su.uGeoSatColorMap.value = this.liveGeoSatColorTex;
+          if (su.uHasGeoSat) su.uHasGeoSat.value = lc.hasGeoSat;
+          if (su.uCloudSourceMode) su.uCloudSourceMode.value = lc.cloudSourceMode;
+          if (su.uPrecipMap && this.livePrecipTex) su.uPrecipMap.value = this.livePrecipTex;
+          if (su.uHasPrecipMap) {
+            su.uHasPrecipMap.value = this.liveEarthConfig.active && this.livePrecipTex !== null ? 1.0 : 0.0;
+          }
+          if (su.uLightningEnabled) {
+            su.uLightningEnabled.value =
+              !this.liveEarthConfig.active || this.liveEarthConfig.lightningEnabled ? 1.0 : 0.0;
+          }
+        }
+      } else {
+        vis.tiltGroup.quaternion.identity();
+        vis.tiltGroup.rotation.z = body.axialTilt;
+        vis.surfaceMesh.rotation.y = body.rotationAngle;
+      }
+
+      this.tempNormal.set(0, 1, 0).applyQuaternion(vis.tiltGroup.quaternion).normalize();
 
       if (vis.cloudMesh) {
         vis.cloudMesh.visible = body.atmosphereDensity > 0.12;
         vis.cloudMesh.scale.setScalar(r);
-        vis.cloudMesh.rotation.y = body.rotationAngle;
+        vis.cloudMesh.rotation.y = earthRotY;
         const cMat = vis.cloudMesh.material as THREE.ShaderMaterial;
+        const lc = this.getLiveCloudUniformState();
         cMat.uniforms.uTime.value = elapsedTime;
+        cMat.uniforms.uCloudMap.value = this.textures.earthClouds;
+        if (this.liveCloudTex) cMat.uniforms.uLiveCoverMap.value = this.liveCloudTex;
+        cMat.uniforms.uLiveCloudMode.value = lc.useLiveClouds;
+        if (this.liveGeoSatMaskTex) cMat.uniforms.uGeoSatMaskMap.value = this.liveGeoSatMaskTex;
+        if (this.liveGeoSatColorTex) cMat.uniforms.uGeoSatColorMap.value = this.liveGeoSatColorTex;
+        cMat.uniforms.uHasGeoSat.value = lc.hasGeoSat;
+        cMat.uniforms.uCloudSourceMode.value = lc.cloudSourceMode;
+        if (this.livePrecipTex) cMat.uniforms.uPrecipMap.value = this.livePrecipTex;
+        cMat.uniforms.uHasPrecipMap.value =
+          this.liveEarthConfig.active && this.livePrecipTex !== null ? 1.0 : 0.0;
+        cMat.uniforms.uShowPrecipOverlay.value =
+          this.liveEarthConfig.active &&
+          this.liveEarthConfig.showPrecipRadar &&
+          this.livePrecipTex !== null
+            ? 1.0
+            : 0.0;
+        cMat.uniforms.uLightningEnabled.value =
+          !this.liveEarthConfig.active || this.liveEarthConfig.lightningEnabled ? 1.0 : 0.0;
         cMat.uniforms.uAtmosphere.value = body.atmosphereDensity;
         cMat.uniforms.uTemperature.value = body.temperature;
         syncStarLights(cMat, occCount);
+      }
+
+      if (vis.earthWeatherGroup) {
+        vis.earthWeatherGroup.visible = this.liveEarthConfig.active && body.atmosphereDensity > 0.12;
+        vis.earthWeatherGroup.scale.setScalar(r);
+        vis.earthWeatherGroup.rotation.y = earthRotY;
+        if (vis.earthEventMeshes) {
+          for (const em of vis.earthEventMeshes) {
+            em.visible = this.liveEarthConfig.showEvents;
+            (em.material as THREE.ShaderMaterial).uniforms.uTime.value = elapsedTime;
+          }
+        }
+        if (vis.earthProbePinMesh) {
+          vis.earthProbePinMesh.visible = this.earthProbeCoords !== null;
+          (vis.earthProbePinMesh.material as THREE.ShaderMaterial).uniforms.uTime.value = elapsedTime;
+        }
       }
 
       if (vis.atmosphereMesh) {
@@ -1023,7 +1318,7 @@ export class BodyRenderer {
         vis.auroraMesh.visible = hasAurora;
         if (hasAurora) {
           vis.auroraMesh.scale.setScalar(r);
-          vis.auroraMesh.rotation.y = body.rotationAngle;
+          vis.auroraMesh.rotation.y = earthRotY;
           vis.root.updateMatrixWorld(true);
 
           let solarWind = 1.0;
@@ -1048,6 +1343,11 @@ export class BodyRenderer {
           auMat.uniforms.uAtmosphere.value = body.atmosphereDensity;
           auMat.uniforms.uSolarWind.value = solarWind;
           auMat.uniforms.uHasStar.value = primaryStarIdx >= 0 ? 1.0 : 0.0;
+          if (this.liveOvationTex) {
+            auMat.uniforms.uOvationMap.value = this.liveOvationTex;
+          }
+          auMat.uniforms.uHasOvation.value =
+            this.liveEarthConfig.active && this.liveOvationTex !== null ? 1.0 : 0.0;
           auMat.uniforms.uInvModelMatrix.value.copy(vis.auroraMesh.matrixWorld).invert();
 
           if (primaryStarIdx >= 0) {
@@ -1728,6 +2028,8 @@ export class BodyRenderer {
 
     let cloudMesh: THREE.Mesh | undefined;
     let auroraMesh: THREE.Mesh | undefined;
+    let earthWeatherGroup: THREE.Group | undefined;
+    let earthProbePinMesh: THREE.Mesh | undefined;
     if (useEarthClouds) {
       const cloudMat = createCloudLayerMaterial(body, this.textures);
       cloudMesh = new THREE.Mesh(SHARED_CLOUD_GEO, cloudMat);
@@ -1739,6 +2041,15 @@ export class BodyRenderer {
       auroraMesh.renderOrder = 3;
       auroraMesh.visible = (body.auroraIntensity ?? 0.78) > 0.01 && body.atmosphereDensity > 0.15;
       tiltGroup.add(auroraMesh);
+
+      earthWeatherGroup = new THREE.Group();
+      earthWeatherGroup.visible = this.liveEarthConfig.active;
+      tiltGroup.add(earthWeatherGroup);
+
+      earthProbePinMesh = new THREE.Mesh(SHARED_EARTH_MARKER_GEO, createEarthProbePinMaterial());
+      earthProbePinMesh.renderOrder = 7;
+      this.applyProbePinPlacement(earthProbePinMesh);
+      earthWeatherGroup.add(earthProbePinMesh);
     }
 
     let jupiterAuroraMesh: THREE.Mesh | undefined;
@@ -2080,7 +2391,7 @@ export class BodyRenderer {
     this.scene.add(root);
     this.scene.add(trailLine);
 
-    return {
+    const created: BodyVisual = {
       bodyId: body.id,
       category: body.category,
       root,
@@ -2090,6 +2401,8 @@ export class BodyRenderer {
       cloudMesh,
       atmosphereMesh,
       auroraMesh,
+      earthWeatherGroup,
+      earthProbePinMesh,
       jupiterAuroraMesh,
       lensVolume,
       sourceGalaxyGroup,
@@ -2123,6 +2436,10 @@ export class BodyRenderer {
       renderedPos: new THREE.Vector3(),
       renderedRadius: 1,
     };
+    if (earthWeatherGroup) {
+      this.rebuildEarthEventMeshes(created);
+    }
+    return created;
   }
 
   private disposeVisual(vis: BodyVisual): void {
@@ -2132,6 +2449,12 @@ export class BodyRenderer {
     if (vis.cloudMesh) (vis.cloudMesh.material as THREE.Material).dispose();
     if (vis.atmosphereMesh) (vis.atmosphereMesh.material as THREE.Material).dispose();
     if (vis.auroraMesh) (vis.auroraMesh.material as THREE.Material).dispose();
+    if (vis.earthEventMeshes) {
+      for (const m of vis.earthEventMeshes) {
+        (m.material as THREE.Material).dispose();
+      }
+    }
+    if (vis.earthProbePinMesh) (vis.earthProbePinMesh.material as THREE.Material).dispose();
     if (vis.jupiterAuroraMesh) (vis.jupiterAuroraMesh.material as THREE.Material).dispose();
     if (vis.lensVolume) (vis.lensVolume.material as THREE.Material).dispose();
     for (const grp of [vis.sourceGalaxyGroup, vis.andromedaGroup, vis.dwarfGalaxyGroup, vis.pillarsGroup]) {
@@ -2186,5 +2509,10 @@ export class BodyRenderer {
     }
     this.visuals.clear();
     this.scene.remove(this.selectionRing);
+    this.liveCloudTex = this.swapLiveTex(this.liveCloudTex, null);
+    this.livePrecipTex = this.swapLiveTex(this.livePrecipTex, null);
+    this.liveOvationTex = this.swapLiveTex(this.liveOvationTex, null);
+    this.liveGeoSatMaskTex = this.swapLiveTex(this.liveGeoSatMaskTex, null);
+    this.liveGeoSatColorTex = this.swapLiveTex(this.liveGeoSatColorTex, null);
   }
 }

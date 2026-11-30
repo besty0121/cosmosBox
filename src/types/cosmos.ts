@@ -461,3 +461,80 @@ export interface AstroStackStatus {
   snrGain: number;
   completed: boolean;
 }
+
+export type LiveEarthEventCategory = 'severeStorms' | 'volcanoes' | 'wildfires';
+
+export interface LiveEarthEvent {
+  id: string;
+  title: string;
+  category: LiveEarthEventCategory;
+  lat: number;
+  lon: number;
+  date: string;
+  description?: string;
+}
+
+export interface LiveEarthScreenMarker {
+  id: string;
+  title: string;
+  category: LiveEarthEventCategory;
+  lat: number;
+  lon: number;
+  x: number;
+  y: number;
+}
+
+export interface EarthWeatherProbe {
+  lat: number;
+  lon: number;
+  label: string;
+  loading: boolean;
+  error?: string;
+  temperatureC?: number;
+  apparentTempC?: number;
+  humidityPct?: number;
+  precipitationMm?: number;
+  cloudCoverPct?: number;
+  pressureHpa?: number;
+  windSpeedKmh?: number;
+  windDirDeg?: number;
+  windDirLabel?: string;
+  weatherCode?: number;
+  weatherLabel?: string;
+  weatherEmoji?: string;
+  localSolarTime?: string;
+  observedTime?: string;
+  eventTitle?: string;
+  eventCategory?: LiveEarthEventCategory;
+}
+
+export type LiveEarthCloudSource = 'ecmwf' | 'geo_sat' | 'geo_sat_ir';
+
+export interface LiveEarthTelemetry {
+  loading: boolean;
+  lastUpdatedIso: string | null;
+  cloudsStatus: 'idle' | 'live' | 'offline';
+  geoSatStatus: 'idle' | 'live' | 'offline';
+  precipStatus: 'idle' | 'live' | 'offline';
+  spaceWeatherStatus: 'idle' | 'live' | 'offline';
+  eventsStatus: 'idle' | 'live' | 'offline';
+  ecmwfObservedAt: string | null;
+  geoSatObservedAt: string | null;
+  precipObservedAt: string | null;
+  eventsLatestAt: string | null;
+  kpIndex: number | null;
+  kpObservedAt: string | null;
+  ovationTime: string | null;
+  eventCount: number;
+  subsolarLat: number | null;
+  subsolarLon: number | null;
+}
+
+export interface LiveEarthVisualConfig {
+  active: boolean;
+  utcSync: boolean;
+  cloudSource: LiveEarthCloudSource;
+  showPrecipRadar: boolean;
+  showEvents: boolean;
+  lightningEnabled: boolean;
+}

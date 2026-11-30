@@ -1,16 +1,20 @@
 import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  CloudRain,
   Compass,
   Focus,
+  Globe,
   Leaf,
   Lock,
   Navigation,
+  RefreshCw,
   Rocket,
   Sparkles,
   Trash2,
   Unlock,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   formatMass,
@@ -24,8 +28,9 @@ import {
   R_SUN,
 } from '../physics/constants';
 import { getWormholeDestinationName, WORMHOLE_DESTINATIONS } from '../scenarios/presets';
+import { formatTimestampAndAge, LIVE_EARTH_QUICK_CITIES } from '../services/liveEarthService';
 import { useCosmosStore } from '../store/useCosmosStore';
-import { BodyCategory } from '../types/cosmos';
+import { BodyCategory, LiveEarthCloudSource } from '../types/cosmos';
 
 const CATEGORY_LABELS: Record<BodyCategory, string> = {
   star: '恒星',
@@ -83,6 +88,13 @@ export function InspectorPanel() {
   const setPillarsViewPreset = useCosmosStore((s) => s.setPillarsViewPreset);
   const toggleFreeFlight = useCosmosStore((s) => s.toggleFreeFlight);
   const traverseWormhole = useCosmosStore((s) => s.traverseWormhole);
+  const liveEarthConfig = useCosmosStore((s) => s.liveEarthConfig);
+  const liveEarthTelemetry = useCosmosStore((s) => s.liveEarthTelemetry);
+  const liveEarthEvents = useCosmosStore((s) => s.liveEarthEvents);
+  const setLiveEarthActive = useCosmosStore((s) => s.setLiveEarthActive);
+  const updateLiveEarthConfig = useCosmosStore((s) => s.updateLiveEarthConfig);
+  const refreshLiveEarthData = useCosmosStore((s) => s.refreshLiveEarthData);
+  const focusAndProbeEarthLocation = useCosmosStore((s) => s.focusAndProbeEarthLocation);
 
   const body = selectedBodyId ? bodies.find((b) => b.id === selectedBodyId) ?? null : null;
 
@@ -679,6 +691,345 @@ export function InspectorPanel() {
                     </div>
                   );
                 })()}
+
+                {body.name.includes('地球') && (
+                  <div className="live-earth-section">
+                    <div className="section-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span>🌐 实时地球气象系统</span>
+                      {liveEarthConfig.active && (() => {
+                        const now = new Date();
+                        const hh = String(now.getHours()).padStart(2, '0');
+                        const mm = String(now.getMinutes()).padStart(2, '0');
+                        const offsetMin = -now.getTimezoneOffset();
+                        const sign = offsetMin >= 0 ? '+' : '-';
+                        const absMin = Math.abs(offsetMin);
+                        const offH = Math.floor(absMin / 60);
+                        const offM = absMin % 60;
+                        const tzTag =
+                          offsetMin === 0
+                            ? 'UTC'
+                            : offM === 0
+                              ? `UTC${sign}${offH}`
+                              : `UTC${sign}${offH}:${String(offM).padStart(2, '0')}`;
+                        const utcStr = now.toISOString().slice(11, 16);
+                        return (
+                          <span
+                            className="mono"
+                            style={{ fontSize: 10, color: '#5ce1ff' }}
+                            title={`实时本地时间（对应协调世界时 ${utcStr} UTC）`}
+                          >
+                            {hh}:{mm} {tzTag}
+                          </span>
+                        );
+                      })()}
+                    </div>
+
+                    <div className="btn-row" style={{ marginBottom: liveEarthConfig.active ? 8 : 0 }}>
+                      <button
+                        className={`hud-btn ${liveEarthConfig.active ? 'active' : ''}`}
+                        style={{ flex: 1, justifyContent: 'center' }}
+                        onClick={() => setLiveEarthActive(!liveEarthConfig.active)}
+                        title="接入全球实况云系 (ECMWF/GFS)、IMERG 30m 降水雷达、NOAA 实时极光、EONET 活跃灾害追踪与点击查当地天气"
+                      >
+                        <Globe size={13} />
+                        {liveEarthConfig.active ? '实时气象运行中' : '开启实时地球气象'}
+                      </button>
+                      {liveEarthConfig.active && (
+                        <button
+                          className="hud-btn icon-only"
+                          style={{ flex: '0 0 32px' }}
+                          onClick={() => void refreshLiveEarthData(true)}
+                          disabled={liveEarthTelemetry.loading}
+                          title="立即强制刷新卫星云图、降水与空间天气数据"
+                        >
+                          <RefreshCw
+                            size={13}
+                            className={liveEarthTelemetry.loading ? 'spin-icon' : ''}
+                          />
+                        </button>
+                      )}
+                    </div>
+
+                    {liveEarthConfig.active && (
+                      <>
+                        <div className="live-source-tabs" role="tablist" aria-label="云图数据源切换">
+                          {(
+                            [
+                              {
+                                id: 'ecmwf',
+                                label: 'ECMWF 模型',
+                                tip: 'Open-Meteo 全球 10° 三层物理模型云量（无死角 · ~15分钟延迟）',
+                              },
+                              {
+                                id: 'geo_sat',
+                                label: '向日葵/GOES',
+                                tip: 'NASA GIBS 向日葵9号+GOES-West/East 实拍云图 + ECMWF 补盲',
+                              },
+                              {
+                                id: 'geo_sat_ir',
+                                label: '卫星红外 IR',
+                                tip: 'Band 13 红外云顶亮温伪彩，高亮台风与强对流冷云顶',
+                              },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              role="tab"
+                              aria-selected={liveEarthConfig.cloudSource === opt.id}
+                              className={`live-source-tab ${liveEarthConfig.cloudSource === opt.id ? 'active' : ''}`}
+                              onClick={() =>
+                                updateLiveEarthConfig({ cloudSource: opt.id as LiveEarthCloudSource })
+                              }
+                              title={opt.tip}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="live-source-note">
+                          {liveEarthConfig.cloudSource === 'ecmwf' &&
+                            '全球 10° 三层模型云量 · 延迟最低，欧非与极区全覆盖'}
+                          {liveEarthConfig.cloudSource === 'geo_sat' &&
+                            '亚太/美洲静止卫星边缘羽化实拍 · 欧非高纬 ECMWF 补盲'}
+                          {liveEarthConfig.cloudSource === 'geo_sat_ir' &&
+                            'Band 13 红外亮温伪彩 · 蓝青黄红高亮深对流与台风眼区'}
+                        </div>
+
+                        <div className="live-source-ledger">
+                          {liveEarthConfig.cloudSource === 'ecmwf' ? (
+                            <div
+                              className="live-source-row"
+                              title="Open-Meteo ECMWF/GFS 全球 10° 实时网格（总/低/中/高云量）"
+                            >
+                              <span className="live-source-name">☁️ 云图 · ECMWF 10°</span>
+                              <span
+                                className={`live-source-time mono ${
+                                  liveEarthTelemetry.cloudsStatus === 'live'
+                                    ? 'is-live'
+                                    : liveEarthTelemetry.cloudsStatus === 'offline'
+                                      ? 'is-off'
+                                      : ''
+                                }`}
+                              >
+                                {liveEarthTelemetry.loading &&
+                                liveEarthTelemetry.cloudsStatus === 'idle'
+                                  ? '拉取中…'
+                                  : liveEarthTelemetry.cloudsStatus === 'offline'
+                                    ? '离线回退'
+                                    : formatTimestampAndAge(
+                                        liveEarthTelemetry.ecmwfObservedAt,
+                                        '约15分钟内'
+                                      )}
+                              </span>
+                            </div>
+                          ) : (
+                            <div
+                              className="live-source-row"
+                              title="NASA GIBS Himawari-9 + GOES-West/East Band 13 + ECMWF 10° 补盲"
+                            >
+                              <span className="live-source-name">🛰️ 云图 · 向日葵/GOES</span>
+                              <span
+                                className={`live-source-time mono ${
+                                  liveEarthTelemetry.geoSatStatus === 'live'
+                                    ? 'is-live'
+                                    : liveEarthTelemetry.geoSatStatus === 'offline'
+                                      ? 'is-off'
+                                      : ''
+                                }`}
+                              >
+                                {liveEarthTelemetry.loading &&
+                                liveEarthTelemetry.geoSatStatus === 'idle'
+                                  ? '拉取中…'
+                                  : liveEarthTelemetry.geoSatStatus === 'offline'
+                                    ? '已回退模型'
+                                    : formatTimestampAndAge(
+                                        liveEarthTelemetry.geoSatObservedAt,
+                                        '约1.5小时前'
+                                      )}
+                              </span>
+                            </div>
+                          )}
+
+                          <div
+                            className="live-source-row"
+                            title="NASA GPM IMERG 30分钟降水反演（卫星反演固有延迟约4-6小时）"
+                          >
+                            <span className="live-source-name">🌧️ 降水 · GPM IMERG</span>
+                            <span
+                              className={`live-source-time mono ${
+                                liveEarthTelemetry.precipStatus === 'live'
+                                  ? 'is-live'
+                                  : liveEarthTelemetry.precipStatus === 'offline'
+                                    ? 'is-off'
+                                    : ''
+                              }`}
+                            >
+                              {liveEarthTelemetry.precipStatus === 'live'
+                                ? formatTimestampAndAge(
+                                    liveEarthTelemetry.precipObservedAt,
+                                    '约4-6小时前'
+                                  )
+                                : liveEarthTelemetry.precipStatus === 'offline'
+                                  ? '离线'
+                                  : '同步中…'}
+                            </span>
+                          </div>
+
+                          <div
+                            className="live-source-row"
+                            title="NOAA SWPC 行星 Kp 地磁指数 + OVATION 极光卵模型"
+                          >
+                            <span className="live-source-name">
+                              🌌 地磁 · NOAA
+                              {liveEarthTelemetry.kpIndex !== null
+                                ? ` Kp ${liveEarthTelemetry.kpIndex.toFixed(1)}`
+                                : ''}
+                            </span>
+                            <span
+                              className={`live-source-time mono ${
+                                liveEarthTelemetry.spaceWeatherStatus === 'live' ? 'is-live' : ''
+                              }`}
+                            >
+                              {liveEarthTelemetry.spaceWeatherStatus === 'live'
+                                ? formatTimestampAndAge(
+                                    liveEarthTelemetry.kpObservedAt ??
+                                      liveEarthTelemetry.ovationTime,
+                                    '实时同步'
+                                  )
+                                : liveEarthTelemetry.spaceWeatherStatus === 'offline'
+                                  ? '离线'
+                                  : '同步中…'}
+                            </span>
+                          </div>
+
+                          <div
+                            className="live-source-row"
+                            title="NASA EONET v3 全球气旋、野火、火山活动实时追踪"
+                          >
+                            <span className="live-source-name">
+                              🌋 灾害 · EONET ({liveEarthTelemetry.eventCount}处)
+                            </span>
+                            <span
+                              className={`live-source-time mono ${
+                                liveEarthTelemetry.eventsStatus === 'live' ? 'is-live' : ''
+                              }`}
+                            >
+                              {liveEarthTelemetry.eventsStatus === 'live'
+                                ? formatTimestampAndAge(
+                                    liveEarthTelemetry.eventsLatestAt,
+                                    '实时追踪'
+                                  )
+                                : liveEarthTelemetry.eventsStatus === 'offline'
+                                  ? '离线'
+                                  : '同步中…'}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="live-earth-toggles">
+                          <button
+                            className={`hud-btn ${liveEarthConfig.utcSync ? 'active' : ''}`}
+                            style={{ fontSize: 11, justifyContent: 'center', height: 27 }}
+                            onClick={() =>
+                              updateLiveEarthConfig({ utcSync: !liveEarthConfig.utcSync })
+                            }
+                            title="使地球自转与 23.44° 倾角精确同步此时现实全球昼夜晨昏线"
+                          >
+                            真实昼夜同步
+                          </button>
+                          <button
+                            className={`hud-btn ${liveEarthConfig.showPrecipRadar ? 'active' : ''}`}
+                            style={{ fontSize: 11, justifyContent: 'center', height: 27 }}
+                            onClick={() =>
+                              updateLiveEarthConfig({
+                                showPrecipRadar: !liveEarthConfig.showPrecipRadar,
+                              })
+                            }
+                            title="在地球云层上方叠加 NASA GPM IMERG 30 分钟降水雷达图"
+                          >
+                            <CloudRain size={12} />
+                            降水雷达层
+                          </button>
+                          <button
+                            className={`hud-btn ${liveEarthConfig.showEvents ? 'active' : ''}`}
+                            style={{ fontSize: 11, justifyContent: 'center', height: 27 }}
+                            onClick={() =>
+                              updateLiveEarthConfig({ showEvents: !liveEarthConfig.showEvents })
+                            }
+                            title="在地球 3D 表面标注活跃热带气旋、火山与野火"
+                          >
+                            气旋/火山标点
+                          </button>
+                          <button
+                            className={`hud-btn ${liveEarthConfig.lightningEnabled ? 'active' : ''}`}
+                            style={{ fontSize: 11, justifyContent: 'center', height: 27 }}
+                            onClick={() =>
+                              updateLiveEarthConfig({
+                                lightningEnabled: !liveEarthConfig.lightningEnabled,
+                              })
+                            }
+                            title="在夜半球强对流风暴区闪烁蓝白雷暴闪电"
+                          >
+                            <Zap size={12} />
+                            夜侧雷暴闪电
+                          </button>
+                        </div>
+
+                        <div className="section-title" style={{ marginTop: 8, marginBottom: 4 }}>
+                          城市与事件快查
+                        </div>
+                        <div className="live-city-row">
+                          {LIVE_EARTH_QUICK_CITIES.map((city) => (
+                            <button
+                              key={city.id}
+                              className="hud-btn live-city-chip"
+                              onClick={() =>
+                                focusAndProbeEarthLocation(city.lat, city.lon, city.name)
+                              }
+                            >
+                              {city.name}
+                            </button>
+                          ))}
+                        </div>
+
+                        {liveEarthEvents.length > 0 && (
+                          <div className="live-event-list">
+                            {liveEarthEvents.slice(0, 3).map((ev) => {
+                              const icon =
+                                ev.category === 'severeStorms'
+                                  ? '🌀'
+                                  : ev.category === 'volcanoes'
+                                    ? '🌋'
+                                    : '🔥';
+                              return (
+                                <button
+                                  key={ev.id}
+                                  className="hud-btn live-event-jump"
+                                  onClick={() =>
+                                    focusAndProbeEarthLocation(ev.lat, ev.lon, ev.title, {
+                                      title: ev.title,
+                                      category: ev.category,
+                                    })
+                                  }
+                                  title="定位至该事件并拉取当地实时天气"
+                                >
+                                  <span>{icon}</span>
+                                  <span className="live-event-jump-name">{ev.title}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        <div className="live-earth-tip">
+                          提示：可直接点击 3D 地球表面任意位置查询当地实时天气
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
               </>
             )}
           </div>

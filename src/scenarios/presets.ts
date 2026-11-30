@@ -1289,6 +1289,85 @@ function createEarthAuroraTheater(): CelestialBody[] {
   return centerMomentum([sun, earth, moon]);
 }
 
+function createLiveEarthTheater(): CelestialBody[] {
+  const sun: CelestialBody = {
+    id: nextBodyId('sun'),
+    name: '太阳',
+    category: 'star',
+    mass: M_SUN,
+    radius: R_SUN,
+    position: { x: 0, y: 0, z: 0 },
+    velocity: { x: 0, y: 0, z: 0 },
+    acceleration: { x: 0, y: 0, z: 0 },
+    temperature: 5778,
+    luminosity: L_SUN,
+    albedo: 0,
+    greenhouse: 0,
+    waterFraction: 0,
+    atmosphereDensity: 0,
+    impactHeat: 0,
+    rotationPeriod: 25.4 * DAY,
+    rotationAngle: 0,
+    axialTilt: 0,
+    color: '#fff1cc',
+    secondaryColor: '#ff7a18',
+    atmosphereColor: '#ffaa33',
+    seed: 215,
+    trail: [{ x: 0, y: 0, z: 0 }],
+    alive: true,
+  };
+
+  // Phase 270 deg places Earth at (0, 0, -1 AU) so default +Z orbit camera faces the sunlit side
+  const earth = makeOrbitingBody(
+    {
+      name: '地球',
+      category: 'rocky',
+      mass: M_EARTH,
+      radius: R_EARTH,
+      temperature: 288,
+      luminosity: 0,
+      albedo: 0.306,
+      greenhouse: 0.38,
+      waterFraction: 0.71,
+      atmosphereDensity: 1.0,
+      auroraIntensity: 0.72,
+      impactHeat: 0,
+      rotationPeriod: DAY,
+      axialTilt: (23.44 * Math.PI) / 180,
+      color: '#1e6ec7',
+      secondaryColor: '#3f9656',
+      atmosphereColor: '#60b8ff',
+    },
+    sun,
+    { semiMajorAU: 1.0, eccentricity: 0.0167, inclinationDeg: 0.0, phaseDeg: 270 }
+  );
+
+  const moon = makeOrbitingBody(
+    {
+      name: '月球',
+      category: 'moon',
+      mass: M_MOON,
+      radius: R_MOON,
+      temperature: 220,
+      luminosity: 0,
+      albedo: 0.12,
+      greenhouse: 0,
+      waterFraction: 0,
+      atmosphereDensity: 0,
+      impactHeat: 0,
+      rotationPeriod: 27.32 * DAY,
+      axialTilt: (6.68 * Math.PI) / 180,
+      color: '#b0b3b8',
+      secondaryColor: '#72757c',
+      atmosphereColor: '#000000',
+    },
+    earth,
+    { semiMajorAU: 3.844e8 / AU, eccentricity: 0.0549, inclinationDeg: 5.14, phaseDeg: 145 }
+  );
+
+  return centerMomentum([sun, earth, moon]);
+}
+
 function createSolarCmeStorm(): CelestialBody[] {
   const sun: CelestialBody = {
     id: nextBodyId('sun'),
@@ -2084,6 +2163,17 @@ export const SCENARIOS: ScenarioDefinition[] = [
     defaultFocusBodyName: '卡冈图雅星门虫洞',
     defaultCameraAngles: { azimuthDeg: 0, elevationDeg: 10 },
     createBodies: createWormholeSaturn,
+  },
+  {
+    id: 'live_earth',
+    name: '🌍 实时地球气象台（云图·降水·极光）',
+    description:
+      '接入全球 3 小时卫星云图、NASA GPM 30 分钟降水雷达、NOAA 实时地磁极光与活跃台风/火山追踪，并同步真实 UTC 昼夜晨昏线；点击地表任意经纬度查询当地实时天气。',
+    defaultTimeScale: 60,
+    defaultCameraDistanceAU: 0.017,
+    defaultFocusBodyName: '地球',
+    defaultCameraAngles: { azimuthDeg: 18, elevationDeg: 14 },
+    createBodies: createLiveEarthTheater,
   },
   {
     id: 'earth_aurora',
