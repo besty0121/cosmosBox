@@ -31,8 +31,10 @@ import {
   fetchGibsLatestTimestamps,
   fetchLiveCloudTexture,
   fetchLiveEarthEvents,
+  fetchLiveEarthquakes,
   fetchLiveGeoSatImage,
   fetchLivePrecipTexture,
+  fetchLiveSatellites,
   fetchLiveSpaceWeather,
   fetchPointWeather,
   kpToAuroraIntensity,
@@ -62,6 +64,7 @@ import {
   CameraMode,
   CmeImpactEvent,
   CollisionEvent,
+  CupolaTelemetry,
   DirectorFps,
   DirectorKeyframe,
   DirectorRecordingResult,
@@ -73,6 +76,8 @@ import {
   LaunchMode,
   LiveEarthEvent,
   LiveEarthEventCategory,
+  LiveEarthQuake,
+  LiveEarthSatelliteOmm,
   LiveEarthScreenMarker,
   LiveEarthTelemetry,
   LiveEarthVisualConfig,
@@ -138,8 +143,12 @@ interface CosmosState {
   liveEarthConfig: LiveEarthVisualConfig;
   liveEarthTelemetry: LiveEarthTelemetry;
   liveEarthEvents: LiveEarthEvent[];
+  liveEarthSatellites: LiveEarthSatelliteOmm[];
+  liveEarthQuakes: LiveEarthQuake[];
   liveEarthMarkers: LiveEarthScreenMarker[];
   earthWeatherProbe: EarthWeatherProbe | null;
+  cupolaStationId: number | null;
+  cupolaTelemetry: CupolaTelemetry | null;
 
   bodies: BodySnapshot[];
   screenLabels: ScreenLabel[];
@@ -230,16 +239,20 @@ interface CosmosState {
     lat: number,
     lon: number,
     labelOverride?: string,
-    eventMeta?: { title: string; category: LiveEarthEventCategory }
+    eventMeta?: { title: string; category: LiveEarthEventCategory },
+    quakeMeta?: EarthWeatherProbe['quakeMeta']
   ) => Promise<void>;
   focusAndProbeEarthLocation: (
     lat: number,
     lon: number,
     labelOverride?: string,
-    eventMeta?: { title: string; category: LiveEarthEventCategory }
+    eventMeta?: { title: string; category: LiveEarthEventCategory },
+    quakeMeta?: EarthWeatherProbe['quakeMeta']
   ) => void;
   clearEarthWeatherProbe: () => void;
   setLiveEarthMarkers: (markers: LiveEarthScreenMarker[]) => void;
+  enterStationCupola: (noradId: number) => void;
+  focusEarthSatellite: (noradId: number) => void;
 
   selectBody: (id: string | null) => void;
   focusBody: (id: string | null, zoomCloser?: boolean) => void;
@@ -390,8 +403,12 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
   liveEarthConfig: { ...DEFAULT_LIVE_EARTH_CONFIG },
   liveEarthTelemetry: { ...DEFAULT_LIVE_EARTH_TELEMETRY },
   liveEarthEvents: [],
+  liveEarthSatellites: [],
+  liveEarthQuakes: [],
   liveEarthMarkers: [],
   earthWeatherProbe: null,
+  cupolaStationId: null,
+  cupolaTelemetry: null,
 
   bodies: [],
   screenLabels: [],
@@ -484,8 +501,13 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
       directorActiveIndex: 0,
       directorPlaying: false,
       liveEarthConfig: nextLiveConfig,
+      liveEarthEvents: [],
+      liveEarthSatellites: [],
+      liveEarthQuakes: [],
       liveEarthMarkers: [],
       earthWeatherProbe: null,
+      cupolaStationId: null,
+      cupolaTelemetry: null,
       astroStackStatus: {
         stacking: false,
         stackedFrames: 0,
@@ -730,8 +752,11 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
   },
 
   setLiveEarthActive: (active) => {
-    const { sceneManager, liveEarthConfig } = get();
+    const { sceneManager, liveEarthConfig, cameraMode } = get();
     const nextConfig: LiveEarthVisualConfig = { ...liveEarthConfig, active };
+    if (!active && cameraMode === 'cupola') {
+      sceneManager?.exitSpecialCameraMode(true);
+    }
     sceneManager?.setLiveEarthConfig(nextConfig);
     if (!active) {
       liveEarthRefreshSeq++;
@@ -739,8 +764,13 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
       sceneManager?.setEarthProbeCoords(null);
       set({
         liveEarthConfig: nextConfig,
+        liveEarthEvents: [],
+        liveEarthSatellites: [],
+        liveEarthQuakes: [],
         liveEarthMarkers: [],
         earthWeatherProbe: null,
+        cupolaStationId: null,
+        cupolaTelemetry: null,
         liveEarthTelemetry: { ...get().liveEarthTelemetry, loading: false },
       });
       get().showToast('🌍 已退出实时地球气象模式（恢复物理沙盒云图）');
@@ -755,9 +785,10 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
     const { sceneManager, liveEarthConfig, liveEarthTelemetry } = get();
     const nextConfig: LiveEarthVisualConfig = { ...liveEarthConfig, ...patch };
     sceneManager?.setLiveEarthConfig(nextConfig);
+    const anyMarkers = nextConfig.showEvents || nextConfig.showSatellites || nextConfig.showQuakes;
     set({
       liveEarthConfig: nextConfig,
-      liveEarthMarkers: nextConfig.active && nextConfig.showEvents ? get().liveEarthMarkers : [],
+      liveEarthMarkers: nextConfig.active && anyMarkers ? get().liveEarthMarkers : [],
     });
     if (
       patch.cloudSource &&
@@ -782,14 +813,17 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
       },
     });
 
-    const [cloudRes, precipRes, geoImgRes, gibsCapRes, swRes, eventsRes] = await Promise.allSettled([
-      fetchLiveCloudTexture(force),
-      fetchLivePrecipTexture(force),
-      fetchLiveGeoSatImage(force),
-      fetchGibsLatestTimestamps(force),
-      fetchLiveSpaceWeather(),
-      fetchLiveEarthEvents(),
-    ]);
+    const [cloudRes, precipRes, geoImgRes, gibsCapRes, swRes, eventsRes, satRes, quakeRes] =
+      await Promise.allSettled([
+        fetchLiveCloudTexture(force),
+        fetchLivePrecipTexture(force),
+        fetchLiveGeoSatImage(force),
+        fetchGibsLatestTimestamps(force),
+        fetchLiveSpaceWeather(),
+        fetchLiveEarthEvents(),
+        fetchLiveSatellites(force),
+        fetchLiveEarthquakes(force),
+      ]);
 
     const cloudGrid = cloudRes.status === 'fulfilled' ? cloudRes.value : null;
     const cloudTex = cloudGrid?.tex ?? null;
@@ -807,6 +841,12 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
         ? swRes.value
         : { kpIndex: null, kpObservedAt: null, ovationTex: null, ovationTime: null };
     const events = eventsRes.status === 'fulfilled' ? eventsRes.value : [];
+    const sats =
+      satRes.status === 'fulfilled'
+        ? satRes.value
+        : { items: [], updatedAt: null, isFallback: true };
+    const quakeData =
+      quakeRes.status === 'fulfilled' ? quakeRes.value : { items: [], latestAt: null };
 
     // Discard stale responses if toggled OFF or superseded
     if (reqId !== liveEarthRefreshSeq || !get().liveEarthConfig.active) {
@@ -827,6 +867,11 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
       geoSatColorTex: geoBuilt?.colorTex ?? null,
     });
     sceneManager?.setLiveEarthEvents(events);
+    sceneManager?.setLiveEarthDynamicLayers({
+      windGrid: cloudGrid?.windGrid128x64 ?? null,
+      satellites: sats.items,
+      quakes: quakeData.items,
+    });
 
     if (sw.kpIndex !== null && engine) {
       const liveAuroraVal = kpToAuroraIntensity(sw.kpIndex);
@@ -850,25 +895,38 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
 
     const subNow = computeSubsolarPoint(new Date());
     const cloudsStatus = cloudTex ? 'live' : 'offline';
+    const windStatus = cloudGrid?.windGrid128x64 ? 'live' : 'offline';
     const geoSatStatus = geoBuilt ? 'live' : 'offline';
     const precipStatus = precipTex ? 'live' : 'offline';
     const spaceWeatherStatus = sw.kpIndex !== null || sw.ovationTex ? 'live' : 'offline';
     const eventsStatus = events.length > 0 ? 'live' : 'offline';
+    const satellitesStatus =
+      sats.items.length === 0 ? 'offline' : sats.isFallback ? 'fallback' : 'live';
+    const quakesStatus = quakeData.items.length > 0 ? 'live' : 'offline';
 
     set({
       liveEarthEvents: events,
+      liveEarthSatellites: sats.items,
+      liveEarthQuakes: quakeData.items,
       liveEarthTelemetry: {
         loading: false,
         lastUpdatedIso: new Date().toISOString(),
         cloudsStatus,
+        windStatus,
         geoSatStatus,
         precipStatus,
         spaceWeatherStatus,
         eventsStatus,
+        satellitesStatus,
+        quakesStatus,
         ecmwfObservedAt: cloudGrid?.observedAt ?? null,
         geoSatObservedAt: gibsTimes.geoSatTime,
         precipObservedAt: gibsTimes.precipTime,
         eventsLatestAt,
+        satellitesUpdatedAt: sats.updatedAt,
+        satelliteCount: sats.items.length,
+        quakesLatestAt: quakeData.latestAt,
+        quakeCount: quakeData.items.length,
         kpIndex: sw.kpIndex,
         kpObservedAt: sw.kpObservedAt,
         ovationTime: sw.ovationTime,
@@ -879,11 +937,11 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
     });
 
     const okParts: string[] = [];
-    if (cloudsStatus === 'live') okParts.push('ECMWF 10° 云图');
-    if (geoSatStatus === 'live') okParts.push('向日葵/GOES 卫星云系');
-    if (precipStatus === 'live') okParts.push('IMERG 降水');
-    if (sw.kpIndex !== null) okParts.push(`NOAA Kp ${sw.kpIndex.toFixed(1)}`);
-    if (events.length > 0) okParts.push(`${events.length} 处活跃灾害`);
+    if (cloudsStatus === 'live') okParts.push('ECMWF 云图与风场');
+    if (geoSatStatus === 'live') okParts.push('向日葵/GOES');
+    if (satellitesStatus === 'live') okParts.push(`${sats.items.length} 颗空间站`);
+    if (quakesStatus === 'live') okParts.push(`${quakeData.items.length} 次地震`);
+    if (sw.kpIndex !== null) okParts.push(`Kp ${sw.kpIndex.toFixed(1)}`);
 
     if (okParts.length > 0) {
       get().showToast(`🌐 实时地球已同步：${okParts.join(' · ')}`);
@@ -892,7 +950,7 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
     }
   },
 
-  probeEarthWeather: async (lat, lon, labelOverride, eventMeta) => {
+  probeEarthWeather: async (lat, lon, labelOverride, eventMeta, quakeMeta) => {
     const reqId = ++liveEarthProbeSeq;
     const { sceneManager } = get();
     sceneManager?.setEarthProbeCoords({ lat, lon });
@@ -905,15 +963,16 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
         loading: true,
         eventTitle: eventMeta?.title,
         eventCategory: eventMeta?.category,
+        quakeMeta,
       },
     });
 
-    const result = await fetchPointWeather(lat, lon, labelOverride, eventMeta);
+    const result = await fetchPointWeather(lat, lon, labelOverride, eventMeta, quakeMeta);
     if (reqId !== liveEarthProbeSeq || !get().liveEarthConfig.active) return;
     set({ earthWeatherProbe: result });
   },
 
-  focusAndProbeEarthLocation: (lat, lon, labelOverride, eventMeta) => {
+  focusAndProbeEarthLocation: (lat, lon, labelOverride, eventMeta, quakeMeta) => {
     const { sceneManager, engine } = get();
     if (!sceneManager || !engine) return;
     const earth = engine.bodies.find((b) => b.alive && b.name.includes('地球'));
@@ -924,9 +983,11 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
         focusBodyId: earth.id,
         cameraMode: 'orbit',
         cameraTargetName: null,
+        cupolaStationId: null,
+        cupolaTelemetry: null,
       });
     }
-    void get().probeEarthWeather(lat, lon, labelOverride, eventMeta);
+    void get().probeEarthWeather(lat, lon, labelOverride, eventMeta, quakeMeta);
   },
 
   clearEarthWeatherProbe: () => {
@@ -936,6 +997,37 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
   },
 
   setLiveEarthMarkers: (markers) => set({ liveEarthMarkers: markers }),
+
+  enterStationCupola: (noradId) => {
+    const { sceneManager, engine, liveEarthConfig } = get();
+    if (!sceneManager || !engine) return;
+    if (!liveEarthConfig.active) {
+      get().setLiveEarthActive(true);
+    }
+    const sat = get().liveEarthSatellites.find((s) => s.noradId === noradId);
+    sceneManager.enterStationCupola(noradId);
+    set({
+      cupolaStationId: noradId,
+      cameraMode: 'cupola',
+    });
+    if (sat) {
+      get().showToast(`🛰️ 已进入「${sat.displayName}」穹顶舱舷窗视角（拖拽环视，Esc 退出）`);
+    }
+  },
+
+  focusEarthSatellite: (noradId) => {
+    const { sceneManager, engine } = get();
+    if (!sceneManager || !engine) return;
+    const sat = get().liveEarthSatellites.find((s) => s.noradId === noradId);
+    sceneManager.focusEarthSatellite(noradId);
+    set({
+      cupolaStationId: null,
+      cupolaTelemetry: null,
+    });
+    if (sat) {
+      get().showToast(`🛰️ 已聚焦实时过境目标：${sat.displayName}`);
+    }
+  },
 
   addDirectorKeyframe: (name) => {
     const { sceneManager, directorKeyframes } = get();

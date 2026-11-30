@@ -10,11 +10,14 @@ import {
   CelestialBody,
   CmeWave,
   LiveEarthEvent,
+  LiveEarthQuake,
+  LiveEarthSatelliteOmm,
   LiveEarthScreenMarker,
   LiveEarthVisualConfig,
   ScaleMode,
   Vec3,
 } from '../types/cosmos';
+import { LiveEarthLayers } from './LiveEarthLayers';
 import {
   createAndromedaStarsMaterial,
   createAndromedaVolumeMaterial,
@@ -680,6 +683,7 @@ export interface BodyVisual {
   earthWeatherGroup?: THREE.Group;
   earthEventMeshes?: THREE.Mesh[];
   earthProbePinMesh?: THREE.Mesh;
+  liveEarthLayers?: LiveEarthLayers;
   jupiterAuroraMesh?: THREE.Mesh;
   lensVolume?: THREE.Mesh;
   sourceGalaxyGroup?: THREE.Group;
@@ -781,6 +785,7 @@ export class BodyRenderer {
   private starColPool = Array.from({ length: MAX_STAR_LIGHTS }, () => new THREE.Color());
   private starRadPool = new Array(MAX_STAR_LIGHTS).fill(5.0);
   private starLumPool = new Array(MAX_STAR_LIGHTS).fill(L_SUN);
+  private lastStarCount = 0;
   private occPosPool = Array.from({ length: MAX_OCCLUDERS }, () => new THREE.Vector3());
   private occRadPool = new Array(MAX_OCCLUDERS).fill(0);
   private occAtmoPool = new Array(MAX_OCCLUDERS).fill(0);
@@ -794,6 +799,10 @@ export class BodyRenderer {
   private liveGeoSatMaskTex: THREE.Texture | null = null;
   private liveGeoSatColorTex: THREE.Texture | null = null;
   private liveEarthEvents: LiveEarthEvent[] = [];
+  private liveWindGrid: Float32Array | null = null;
+  private liveSatellites: LiveEarthSatelliteOmm[] = [];
+  private liveQuakes: LiveEarthQuake[] = [];
+  private hiddenCupolaNoradId: number | null = null;
   private earthProbeCoords: { lat: number; lon: number } | null = null;
   private tempSunDir = new THREE.Vector3();
   private tempLocalHit = new THREE.Vector3();
@@ -949,6 +958,74 @@ export class BodyRenderer {
     }
   }
 
+  public setLiveEarthDynamicLayers(layers: {
+    windGrid?: Float32Array | null;
+    satellites?: LiveEarthSatelliteOmm[];
+    quakes?: LiveEarthQuake[];
+  }): void {
+    if (layers.windGrid !== undefined) {
+      this.liveWindGrid = layers.windGrid;
+    }
+    if (layers.satellites !== undefined) {
+      this.liveSatellites = layers.satellites;
+    }
+    if (layers.quakes !== undefined) {
+      this.liveQuakes = layers.quakes;
+    }
+    for (const vis of this.visuals.values()) {
+      if (!vis.liveEarthLayers) continue;
+      if (layers.windGrid !== undefined) vis.liveEarthLayers.setWindGrid(this.liveWindGrid);
+      if (layers.satellites !== undefined) vis.liveEarthLayers.setSatellites(this.liveSatellites);
+      if (layers.quakes !== undefined) vis.liveEarthLayers.setQuakes(this.liveQuakes);
+    }
+  }
+
+  public setHiddenCupolaNoradId(noradId: number | null): void {
+    this.hiddenCupolaNoradId = noradId;
+  }
+
+  public getEarthStationCoords(noradId: number): { lat: number; lon: number } | null {
+    for (const vis of this.visuals.values()) {
+      if (!vis.liveEarthLayers) continue;
+      const found = vis.liveEarthLayers
+        .getStationProjections()
+        .find((s) => s.noradId === noradId);
+      if (found) return { lat: found.lat, lon: found.lon };
+    }
+    return null;
+  }
+
+  public getEarthStationWorldPose(
+    bodyId: string,
+    noradId: number
+  ): {
+    name: string;
+    position: THREE.Vector3;
+    forward: THREE.Vector3;
+    nadir: THREE.Vector3;
+    right: THREE.Vector3;
+    lat: number;
+    lon: number;
+    altKm: number;
+    speedKms: number;
+    primaryStarDir: THREE.Vector3 | null;
+  } | null {
+    const vis = this.visuals.get(bodyId);
+    if (!vis || !vis.liveEarthLayers || !vis.earthWeatherGroup) return null;
+    vis.root.updateMatrixWorld(true);
+    const pose = vis.liveEarthLayers.getStationWorldPose(
+      noradId,
+      vis.earthWeatherGroup.matrixWorld,
+      vis.renderedPos
+    );
+    if (!pose) return null;
+    const primaryStarDir =
+      this.starPosPool.length > 0 && this.lastStarCount > 0
+        ? this.starPosPool[0].clone().sub(vis.renderedPos).normalize()
+        : null;
+    return { ...pose, primaryStarDir };
+  }
+
   public setEarthProbeCoords(coords: { lat: number; lon: number } | null): void {
     this.earthProbeCoords = coords ? { ...coords } : null;
     for (const vis of this.visuals.values()) {
@@ -1032,7 +1109,11 @@ export class BodyRenderer {
     width: number,
     height: number
   ): LiveEarthScreenMarker[] {
-    if (!this.liveEarthConfig.active || !this.liveEarthConfig.showEvents || this.liveEarthEvents.length === 0) {
+    const anyEnabled =
+      this.liveEarthConfig.showEvents ||
+      this.liveEarthConfig.showSatellites ||
+      this.liveEarthConfig.showQuakes;
+    if (!this.liveEarthConfig.active || !anyEnabled) {
       return [];
     }
     let earthVis: BodyVisual | null = null;
@@ -1047,33 +1128,81 @@ export class BodyRenderer {
     earthVis.surfaceMesh.updateMatrixWorld(true);
     const markers: LiveEarthScreenMarker[] = [];
 
-    for (const ev of this.liveEarthEvents) {
-      latLonToLocalUnit(ev.lat, ev.lon, this.tempLocalHit);
-      this.tempProjMarker.copy(this.tempLocalHit).multiplyScalar(1.018).applyMatrix4(earthVis.surfaceMesh.matrixWorld);
-      this.tempWorldOut.subVectors(this.tempProjMarker, earthVis.renderedPos).normalize();
+    const pushProjectedPoint = (
+      localPos: THREE.Vector3,
+      marker: Omit<LiveEarthScreenMarker, 'x' | 'y'>,
+      minDot = 0.14
+    ): boolean => {
+      this.tempProjMarker.copy(localPos).applyMatrix4(earthVis!.surfaceMesh.matrixWorld);
+      this.tempWorldOut.subVectors(this.tempProjMarker, earthVis!.renderedPos).normalize();
       this.tempCamDir.subVectors(camera.position, this.tempProjMarker).normalize();
-      if (this.tempWorldOut.dot(this.tempCamDir) <= 0.14) continue;
+      if (this.tempWorldOut.dot(this.tempCamDir) <= minDot) return false;
 
       this.tempProjMarker.project(camera);
-      if (this.tempProjMarker.z < -1 || this.tempProjMarker.z > 1) continue;
+      if (this.tempProjMarker.z < -1 || this.tempProjMarker.z > 1) return false;
       const sx = (this.tempProjMarker.x * 0.5 + 0.5) * width;
       const sy = (-this.tempProjMarker.y * 0.5 + 0.5) * height;
-      if (sx < 16 || sx > width - 16 || sy < 16 || sy > height - 16) continue;
+      if (sx < 16 || sx > width - 16 || sy < 16 || sy > height - 16) return false;
 
-      const overlaps = markers.some(
-        (m) => Math.abs(m.x - sx) < 125 && Math.abs(m.y - sy) < 28
-      );
-      if (overlaps) continue;
+      const overlaps = markers.some((m) => Math.abs(m.x - sx) < 125 && Math.abs(m.y - sy) < 28);
+      if (overlaps) return false;
+      markers.push({ ...marker, x: sx, y: sy });
+      return true;
+    };
 
-      markers.push({
-        id: ev.id,
-        title: ev.title,
-        category: ev.category,
-        lat: ev.lat,
-        lon: ev.lon,
-        x: sx,
-        y: sy,
-      });
+    if (this.liveEarthConfig.showSatellites && earthVis.liveEarthLayers) {
+      for (const sat of earthVis.liveEarthLayers.getStationProjections()) {
+        if (sat.noradId === this.hiddenCupolaNoradId) continue;
+        pushProjectedPoint(
+          sat.localPos,
+          {
+            id: `sat-${sat.noradId}`,
+            kind: 'satellite',
+            title: sat.name,
+            lat: sat.lat,
+            lon: sat.lon,
+            noradId: sat.noradId,
+            altKm: sat.altKm,
+          },
+          0.08
+        );
+      }
+    }
+
+    if (this.liveEarthConfig.showEvents) {
+      for (const ev of this.liveEarthEvents) {
+        latLonToLocalUnit(ev.lat, ev.lon, this.tempLocalHit).multiplyScalar(1.018);
+        pushProjectedPoint(this.tempLocalHit, {
+          id: ev.id,
+          kind: 'event',
+          title: ev.title,
+          category: ev.category,
+          lat: ev.lat,
+          lon: ev.lon,
+        });
+      }
+    }
+
+    if (this.liveEarthConfig.showQuakes) {
+      let quakeBadges = 0;
+      for (const q of this.liveQuakes) {
+        if (quakeBadges >= 8) break;
+        latLonToLocalUnit(q.lat, q.lon, this.tempLocalHit).multiplyScalar(1.016);
+        if (
+          pushProjectedPoint(this.tempLocalHit, {
+            id: `quake-${q.id}`,
+            kind: 'quake',
+            title: q.place,
+            lat: q.lat,
+            lon: q.lon,
+            mag: q.mag,
+            depthKm: q.depthKm,
+            timeIso: q.timeIso,
+          })
+        ) {
+          quakeBadges++;
+        }
+      }
     }
     return markers;
   }
@@ -1112,6 +1241,7 @@ export class BodyRenderer {
         starCount++;
       }
     }
+    this.lastStarCount = starCount;
 
     for (const body of bodies) {
       if (!body.alive) continue;
@@ -1301,6 +1431,16 @@ export class BodyRenderer {
         if (vis.earthProbePinMesh) {
           vis.earthProbePinMesh.visible = this.earthProbeCoords !== null;
           (vis.earthProbePinMesh.material as THREE.ShaderMaterial).uniforms.uTime.value = elapsedTime;
+        }
+        if (vis.liveEarthLayers && vis.earthWeatherGroup.visible) {
+          vis.liveEarthLayers.update(
+            syncDt,
+            elapsedTime,
+            this.liveEarthConfig.showWindStreams,
+            this.liveEarthConfig.showSatellites,
+            this.liveEarthConfig.showQuakes,
+            this.hiddenCupolaNoradId
+          );
         }
       }
 
@@ -2030,6 +2170,7 @@ export class BodyRenderer {
     let auroraMesh: THREE.Mesh | undefined;
     let earthWeatherGroup: THREE.Group | undefined;
     let earthProbePinMesh: THREE.Mesh | undefined;
+    let liveEarthLayers: LiveEarthLayers | undefined;
     if (useEarthClouds) {
       const cloudMat = createCloudLayerMaterial(body, this.textures);
       cloudMesh = new THREE.Mesh(SHARED_CLOUD_GEO, cloudMat);
@@ -2050,6 +2191,12 @@ export class BodyRenderer {
       earthProbePinMesh.renderOrder = 7;
       this.applyProbePinPlacement(earthProbePinMesh);
       earthWeatherGroup.add(earthProbePinMesh);
+
+      liveEarthLayers = new LiveEarthLayers();
+      liveEarthLayers.setWindGrid(this.liveWindGrid);
+      liveEarthLayers.setSatellites(this.liveSatellites);
+      liveEarthLayers.setQuakes(this.liveQuakes);
+      earthWeatherGroup.add(liveEarthLayers.group);
     }
 
     let jupiterAuroraMesh: THREE.Mesh | undefined;
@@ -2403,6 +2550,7 @@ export class BodyRenderer {
       auroraMesh,
       earthWeatherGroup,
       earthProbePinMesh,
+      liveEarthLayers,
       jupiterAuroraMesh,
       lensVolume,
       sourceGalaxyGroup,
@@ -2455,6 +2603,7 @@ export class BodyRenderer {
       }
     }
     if (vis.earthProbePinMesh) (vis.earthProbePinMesh.material as THREE.Material).dispose();
+    if (vis.liveEarthLayers) vis.liveEarthLayers.dispose();
     if (vis.jupiterAuroraMesh) (vis.jupiterAuroraMesh.material as THREE.Material).dispose();
     if (vis.lensVolume) (vis.lensVolume.material as THREE.Material).dispose();
     for (const grp of [vis.sourceGalaxyGroup, vis.andromedaGroup, vis.dwarfGalaxyGroup, vis.pillarsGroup]) {

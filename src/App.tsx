@@ -98,6 +98,7 @@ export function App() {
         useCosmosStore.setState({
           cameraMode: mode,
           cameraTargetName: targetName ?? null,
+          ...(mode === 'cupola' ? {} : { cupolaStationId: null, cupolaTelemetry: null }),
         });
       },
       onTelemetryTick: (fps) => {
@@ -168,6 +169,9 @@ export function App() {
       },
       onEarthMarkersUpdate: (markers) => {
         useCosmosStore.getState().setLiveEarthMarkers(markers);
+      },
+      onCupolaTelemetry: (telemetry) => {
+        useCosmosStore.setState({ cupolaTelemetry: telemetry });
       },
     });
 

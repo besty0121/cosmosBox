@@ -1,43 +1,114 @@
-import { Droplets, Flame, Gauge, MapPin, Wind, X } from 'lucide-react';
+import { Activity, Droplets, Eye, Flame, Gauge, MapPin, Moon, Sun, Wind, X } from 'lucide-react';
 import { formatLatLon, formatTimestampAndAge } from '../services/liveEarthService';
 import { useCosmosStore } from '../store/useCosmosStore';
 
 export function LiveEarthOverlay() {
   const hudVisible = useCosmosStore((s) => s.hudVisible);
   const astroPhotoActive = useCosmosStore((s) => s.astroPhotoActive);
+  const cameraMode = useCosmosStore((s) => s.cameraMode);
   const liveEarthConfig = useCosmosStore((s) => s.liveEarthConfig);
   const markers = useCosmosStore((s) => s.liveEarthMarkers);
   const probe = useCosmosStore((s) => s.earthWeatherProbe);
+  const cupolaTelemetry = useCosmosStore((s) => s.cupolaTelemetry);
+  const liveEarthSatellites = useCosmosStore((s) => s.liveEarthSatellites);
 
   const focusAndProbeEarthLocation = useCosmosStore((s) => s.focusAndProbeEarthLocation);
   const clearEarthWeatherProbe = useCosmosStore((s) => s.clearEarthWeatherProbe);
+  const enterStationCupola = useCosmosStore((s) => s.enterStationCupola);
+  const exitSpecialCameraMode = useCosmosStore((s) => s.exitSpecialCameraMode);
 
   if (!hudVisible || astroPhotoActive || !liveEarthConfig.active) {
     return null;
   }
 
+  const showPins =
+    cameraMode !== 'cupola' &&
+    (liveEarthConfig.showEvents || liveEarthConfig.showSatellites || liveEarthConfig.showQuakes) &&
+    markers.length > 0;
+
   return (
     <>
-      {liveEarthConfig.showEvents && markers.length > 0 && (
+      {showPins && (
         <div className="live-earth-markers-layer">
           {markers.map((m) => {
+            if (m.kind === 'satellite') {
+              const shortTitle = m.title.length > 18 ? `${m.title.slice(0, 17)}…` : m.title;
+              const altText = m.altKm !== undefined ? ` · ${Math.round(m.altKm)}km` : '';
+              return (
+                <button
+                  key={m.id}
+                  className="earth-event-pin cat-satellite"
+                  style={{
+                    transform: `translate3d(${m.x}px, ${m.y}px, 0) translate(-50%, -115%)`,
+                  }}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (m.noradId !== undefined) {
+                      enterStationCupola(m.noradId);
+                    }
+                  }}
+                  title={`${m.title} (${formatLatLon(m.lat, m.lon)}${altText}) — 点击进入穹顶舷窗第一人称视角`}
+                >
+                  <span>🛰️</span>
+                  <span className="earth-event-pin-title">
+                    {shortTitle}
+                    {altText}
+                  </span>
+                </button>
+              );
+            }
+
+            if (m.kind === 'quake') {
+              const shortTitle = m.title.length > 18 ? `${m.title.slice(0, 17)}…` : m.title;
+              const magPrefix = m.mag !== undefined ? `M${m.mag.toFixed(1)} ` : '';
+              return (
+                <button
+                  key={m.id}
+                  className="earth-event-pin cat-quake"
+                  style={{
+                    transform: `translate3d(${m.x}px, ${m.y}px, 0) translate(-50%, -115%)`,
+                  }}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    focusAndProbeEarthLocation(m.lat, m.lon, m.title, undefined, {
+                      mag: m.mag ?? 0,
+                      depthKm: m.depthKm ?? 10,
+                      place: m.title,
+                      timeIso: m.timeIso ?? '',
+                    });
+                  }}
+                  title={`${magPrefix}${m.title} (震源 ${(m.depthKm ?? 10).toFixed(1)} km) — 点击聚焦并查询当地气象与震情`}
+                >
+                  <span>🌊</span>
+                  <span className="earth-event-pin-title">
+                    {magPrefix}
+                    {shortTitle}
+                  </span>
+                </button>
+              );
+            }
+
             const badgeEmoji =
               m.category === 'severeStorms' ? '🌀' : m.category === 'volcanoes' ? '🌋' : '🔥';
             const shortTitle = m.title.length > 22 ? `${m.title.slice(0, 21)}…` : m.title;
             return (
               <button
                 key={m.id}
-                className={`earth-event-pin cat-${m.category}`}
+                className={`earth-event-pin cat-${m.category ?? 'wildfires'}`}
                 style={{
                   transform: `translate3d(${m.x}px, ${m.y}px, 0) translate(-50%, -115%)`,
                 }}
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
-                  focusAndProbeEarthLocation(m.lat, m.lon, m.title, {
-                    title: m.title,
-                    category: m.category,
-                  });
+                  focusAndProbeEarthLocation(
+                    m.lat,
+                    m.lon,
+                    m.title,
+                    m.category ? { title: m.title, category: m.category } : undefined
+                  );
                 }}
                 title={`${m.title} (${formatLatLon(m.lat, m.lon)}) — 点击聚焦并查询当地实时气象`}
               >
@@ -79,6 +150,17 @@ export function LiveEarthOverlay() {
             <div className="probe-event-tag">
               <Flame size={12} />
               <span>活跃事件：{probe.eventTitle}</span>
+            </div>
+          )}
+
+          {probe.quakeMeta && (
+            <div className="probe-quake-tag">
+              <Activity size={12} />
+              <span>
+                地震速报：M{probe.quakeMeta.mag.toFixed(1)} · 震源{' '}
+                {probe.quakeMeta.depthKm.toFixed(1)} km ·{' '}
+                {formatTimestampAndAge(probe.quakeMeta.timeIso, '24h 内')}
+              </span>
             </div>
           )}
 
@@ -149,6 +231,73 @@ export function LiveEarthOverlay() {
             </>
           )}
         </div>
+      )}
+
+      {cameraMode === 'cupola' && (
+        <>
+          <div className="cupola-hud-frame" aria-hidden="true">
+            <div className="cupola-corner tl" />
+            <div className="cupola-corner tr" />
+            <div className="cupola-corner bl" />
+            <div className="cupola-corner br" />
+          </div>
+          <div
+            className="glass-panel cupola-telemetry-bar"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <div className="cupola-telemetry-main">
+              <span className="cupola-badge">
+                <Eye size={13} /> 穹顶舷窗视角
+              </span>
+              <strong className="cupola-station-title">
+                {cupolaTelemetry?.name ?? '空间站轨道舷窗'}
+              </strong>
+              {cupolaTelemetry && (
+                <div className="cupola-metrics mono">
+                  <span>高度 {cupolaTelemetry.altKm.toFixed(0)} km</span>
+                  <span>·</span>
+                  <span>速度 {cupolaTelemetry.speedKms.toFixed(2)} km/s</span>
+                  <span>·</span>
+                  <span>{formatLatLon(cupolaTelemetry.lat, cupolaTelemetry.lon)}</span>
+                  <span
+                    className={`cupola-status-pill ${
+                      cupolaTelemetry.sunlit ? 'is-sunlit' : 'is-shadow'
+                    }`}
+                  >
+                    {cupolaTelemetry.sunlit ? <Sun size={10} /> : <Moon size={10} />}
+                    {cupolaTelemetry.sunlit ? '阳照区' : '地影区'}
+                  </span>
+                </div>
+              )}
+            </div>
+            <div className="cupola-controls-row">
+              {liveEarthSatellites.length > 0 && (
+                <div className="cupola-switch-row">
+                  {liveEarthSatellites.map((sat) => (
+                    <button
+                      key={sat.noradId}
+                      className={`hud-btn cupola-switch-btn ${
+                        cupolaTelemetry?.noradId === sat.noradId ? 'active' : ''
+                      }`}
+                      onClick={() => enterStationCupola(sat.noradId)}
+                      title={`切换至 ${sat.name} 舷窗`}
+                    >
+                      {sat.displayName}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <span className="cupola-hint">左键拖拽环视天际线</span>
+              <button
+                className="hud-btn amber active cupola-exit-btn"
+                onClick={exitSpecialCameraMode}
+                title="退出空间站舷窗视角 (Esc)"
+              >
+                <X size={12} /> 退出舷窗 (Esc)
+              </button>
+            </div>
+          </div>
+        </>
       )}
     </>
   );

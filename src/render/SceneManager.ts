@@ -24,6 +24,7 @@ import {
   CelestialBody,
   CmeImpactEvent,
   CollisionEvent,
+  CupolaTelemetry,
   DirectorFps,
   DirectorKeyframe,
   DirectorRecordingResult,
@@ -32,6 +33,8 @@ import {
   KilonovaEvent,
   LaunchMode,
   LiveEarthEvent,
+  LiveEarthQuake,
+  LiveEarthSatelliteOmm,
   LiveEarthScreenMarker,
   LiveEarthVisualConfig,
   ScaleMode,
@@ -122,6 +125,7 @@ export interface SceneCallbacks {
   ) => void;
   onEarthSurfaceProbe?: (bodyId: string, lat: number, lon: number) => void;
   onEarthMarkersUpdate?: (markers: LiveEarthScreenMarker[]) => void;
+  onCupolaTelemetry?: (telemetry: CupolaTelemetry | null) => void;
 }
 
 export class SceneManager {
@@ -189,6 +193,13 @@ export class SceneManager {
   private flightForward = new THREE.Vector3();
   private flightRight = new THREE.Vector3();
   private flightUp = new THREE.Vector3();
+
+  // ISS / Tiangong / HST Cupola first-person window state
+  private cupolaStationId: number | null = null;
+  private cupolaYaw = 0;
+  private cupolaPitch = -0.46;
+  private isDraggingCupola = false;
+  private lastCupolaPointer = new THREE.Vector2();
 
   // Keyframe Director & Clean MP4/WebM Video Recording state
   private directorKeyframes: DirectorKeyframe[] = [];
@@ -543,18 +554,36 @@ export class SceneManager {
   public exitSpecialCameraMode(notify = true): void {
     if (this.cameraMode === 'orbit') return;
     const prevMode = this.cameraMode;
-    const prevBodyId = this.surfaceBodyId ?? this.tourCurrentBodyId;
+    const prevBodyId =
+      this.surfaceBodyId ??
+      this.tourCurrentBodyId ??
+      (prevMode === 'cupola' ? this.focusBodyId : null);
     this.cameraMode = 'orbit';
     this.surfaceBodyId = null;
+    this.cupolaStationId = null;
     this.isDraggingSurface = false;
+    this.isDraggingCupola = false;
     this.isDraggingFlightLook = false;
     this.isDraggingFlightRoll = false;
+    this.bodyRenderer.setHiddenCupolaNoradId(null);
     this.flightKeys.clear();
     this.flightVelocity.set(0, 0, 0);
     this.camera.up.set(0, 1, 0);
     this.controls.enabled = true;
 
-    if (prevMode === 'director') {
+    if (prevMode === 'cupola') {
+      if (Math.abs(this.camera.fov - 48) > 0.05) {
+        this.camera.fov = 48;
+        this.camera.updateProjectionMatrix();
+      }
+      this.callbacks.onCupolaTelemetry?.(null);
+      if (prevBodyId) {
+        this.focusOnBody(prevBodyId, true);
+      } else {
+        this.controls.target.set(0, 0, 0);
+        this.controls.update();
+      }
+    } else if (prevMode === 'director') {
       this.directorPlaying = false;
       const shouldStopRec = this.directorRecordOnPlay && this.videoRecorder.isRecording();
       this.directorRecordOnPlay = false;
@@ -1606,11 +1635,15 @@ export class SceneManager {
   public setLiveEarthConfig(config: LiveEarthVisualConfig): void {
     this.liveEarthConfig = { ...config };
     this.bodyRenderer.setLiveEarthConfig(config);
-    if (!config.active || !config.showEvents) {
+    const anyMarkers = config.showEvents || config.showSatellites || config.showQuakes;
+    if (!config.active || !anyMarkers) {
       if (this.lastProjectedEarthMarkers) {
         this.lastProjectedEarthMarkers = false;
         this.callbacks.onEarthMarkersUpdate?.([]);
       }
+    }
+    if (!config.active && this.cameraMode === 'cupola') {
+      this.exitSpecialCameraMode(true);
     }
   }
 
@@ -1624,8 +1657,97 @@ export class SceneManager {
     this.bodyRenderer.setLiveEarthEvents(events);
   }
 
+  public setLiveEarthDynamicLayers(layers: {
+    windGrid?: Float32Array | null;
+    satellites?: LiveEarthSatelliteOmm[];
+    quakes?: LiveEarthQuake[];
+  }): void {
+    this.bodyRenderer.setLiveEarthDynamicLayers(layers);
+  }
+
   public setEarthProbeCoords(coords: { lat: number; lon: number } | null): void {
     this.bodyRenderer.setEarthProbeCoords(coords);
+  }
+
+  public focusEarthSatellite(noradId: number): void {
+    const coords = this.bodyRenderer.getEarthStationCoords(noradId);
+    if (coords) {
+      this.focusEarthLatLon(coords.lat, coords.lon);
+    }
+  }
+
+  public enterStationCupola(noradId: number): void {
+    const earth = this.engine.bodies.find((b) => b.alive && b.name.includes('地球'));
+    if (!earth) return;
+
+    this.exitSpecialCameraMode(false);
+    this.cameraMode = 'cupola';
+    this.cupolaStationId = noradId;
+    this.cupolaYaw = 0;
+    this.cupolaPitch = -0.46;
+    this.focusBodyId = earth.id;
+    this.selectedBodyId = earth.id;
+    this.originMeters = { ...earth.position };
+    this.controls.enabled = false;
+    this.camera.fov = 64;
+    this.camera.updateProjectionMatrix();
+    this.bodyRenderer.setHiddenCupolaNoradId(noradId);
+    this.updateCupolaCamera(true);
+    this.callbacks.onCameraModeChange('cupola', earth.name);
+  }
+
+  private computeCupolaState(): CupolaTelemetry | null {
+    if (this.cameraMode !== 'cupola' || this.cupolaStationId === null) return null;
+    const earth = this.engine.bodies.find((b) => b.alive && b.name.includes('地球'));
+    if (!earth) return null;
+
+    this.originMeters.x = earth.position.x;
+    this.originMeters.y = earth.position.y;
+    this.originMeters.z = earth.position.z;
+
+    const pose = this.bodyRenderer.getEarthStationWorldPose(earth.id, this.cupolaStationId);
+    if (!pose) return null;
+
+    const cosY = Math.cos(this.cupolaYaw);
+    const sinY = Math.sin(this.cupolaYaw);
+    const horizDir = pose.forward
+      .clone()
+      .multiplyScalar(cosY)
+      .addScaledVector(pose.right, sinY)
+      .normalize();
+    const cosP = Math.cos(this.cupolaPitch);
+    const sinP = Math.sin(this.cupolaPitch);
+    const lookDir = horizDir
+      .multiplyScalar(cosP)
+      .addScaledVector(pose.nadir, -sinP)
+      .normalize();
+
+    this.camera.position.copy(pose.position);
+    this.camera.up.copy(pose.nadir).negate();
+    this.camera.lookAt(
+      pose.position.clone().addScaledVector(lookDir, Math.max(2.0, pose.position.length() * 0.4))
+    );
+
+    const sunlit = pose.primaryStarDir
+      ? pose.nadir.clone().negate().dot(pose.primaryStarDir) > -0.34
+      : true;
+
+    return {
+      noradId: this.cupolaStationId,
+      name: pose.name,
+      lat: pose.lat,
+      lon: pose.lon,
+      altKm: pose.altKm,
+      speedKms: pose.speedKms,
+      sunlit,
+    };
+  }
+
+  private updateCupolaCamera(emitImmediately = false): void {
+    const telemetry = this.computeCupolaState();
+    if (emitImmediately && telemetry) {
+      this.callbacks.onCupolaTelemetry?.(telemetry);
+    }
   }
 
   public focusEarthLatLon(lat: number, lon: number): void {
@@ -2171,6 +2293,14 @@ export class SceneManager {
       return;
     }
 
+    if (this.cameraMode === 'cupola') {
+      if (e.button === 0) {
+        this.isDraggingCupola = true;
+        this.lastCupolaPointer.set(e.clientX, e.clientY);
+      }
+      return;
+    }
+
     if (this.cameraMode === 'flight') {
       this.pointerDownScreen.set(e.clientX, e.clientY);
       this.lastFlightPointer.set(e.clientX, e.clientY);
@@ -2214,6 +2344,15 @@ export class SceneManager {
       return;
     }
 
+    if (this.cameraMode === 'cupola' && this.isDraggingCupola) {
+      const dx = e.clientX - this.lastCupolaPointer.x;
+      const dy = e.clientY - this.lastCupolaPointer.y;
+      this.lastCupolaPointer.set(e.clientX, e.clientY);
+      this.cupolaYaw += dx * 0.0045;
+      this.cupolaPitch = Math.max(-1.42, Math.min(0.42, this.cupolaPitch - dy * 0.0042));
+      return;
+    }
+
     if (this.cameraMode === 'flight' && (this.isDraggingFlightLook || this.isDraggingFlightRoll)) {
       const dx = e.clientX - this.lastFlightPointer.x;
       const dy = e.clientY - this.lastFlightPointer.y;
@@ -2238,6 +2377,11 @@ export class SceneManager {
 
     if (this.cameraMode === 'surface') {
       this.isDraggingSurface = false;
+      return;
+    }
+
+    if (this.cameraMode === 'cupola') {
+      this.isDraggingCupola = false;
       return;
     }
 
@@ -2463,11 +2607,13 @@ export class SceneManager {
       this.callbacks.onCmeImpact(ci);
     }
 
-    // 2. Camera mode update (Transit / Surface / Cinematic / 6-DOF Flight / Keyframe Director / Orbit)
+    // 2. Camera mode update (Transit / Surface / Cupola / Cinematic / 6-DOF Flight / Keyframe Director / Orbit)
     if (this.wormholeTransit) {
       this.updateWormholeTransit(dt);
     } else if (this.cameraMode === 'surface') {
       this.updateSurfaceCamera();
+    } else if (this.cameraMode === 'cupola') {
+      this.updateCupolaCamera(false);
     } else if (this.cameraMode === 'cinematic') {
       this.updateCinematicCamera(dt);
     } else if (this.cameraMode === 'flight') {
@@ -2491,13 +2637,17 @@ export class SceneManager {
     const camDist =
       this.cameraMode === 'surface'
         ? 0.04
-        : this.cameraMode === 'flight' || this.cameraMode === 'director'
-          ? Math.max(0.25, Math.min(200, this.getNearestVisualDistance().clearance * 0.35))
-          : this.camera.position.distanceTo(this.controls.target);
+        : this.cameraMode === 'cupola'
+          ? 0.08
+          : this.cameraMode === 'flight' || this.cameraMode === 'director'
+            ? Math.max(0.25, Math.min(200, this.getNearestVisualDistance().clearance * 0.35))
+            : this.camera.position.distanceTo(this.controls.target);
     const desiredNear =
-      this.cameraMode === 'flight' || this.cameraMode === 'director'
-        ? Math.max(0.004, Math.min(0.5, camDist * 0.04))
-        : Math.max(0.0004, Math.min(2.0, camDist * 0.002));
+      this.cameraMode === 'cupola'
+        ? 0.002
+        : this.cameraMode === 'flight' || this.cameraMode === 'director'
+          ? Math.max(0.004, Math.min(0.5, camDist * 0.04))
+          : Math.max(0.0004, Math.min(2.0, camDist * 0.002));
     const desiredFar = Math.max(60000, camDist * 250);
     if (Math.abs(this.camera.near - desiredNear) / this.camera.near > 0.15) {
       this.camera.near = desiredNear;
@@ -2628,7 +2778,11 @@ export class SceneManager {
         this.callbacks.onLabelsUpdate(projected);
       }
 
-      if (this.liveEarthConfig.active && this.liveEarthConfig.showEvents && !this.astroPhotoActive) {
+      const anyEarthMarkers =
+        this.liveEarthConfig.showEvents ||
+        this.liveEarthConfig.showSatellites ||
+        this.liveEarthConfig.showQuakes;
+      if (this.liveEarthConfig.active && anyEarthMarkers && !this.astroPhotoActive) {
         const w = this.container.clientWidth || window.innerWidth;
         const h = this.container.clientHeight || window.innerHeight;
         const markers = this.bodyRenderer.projectLiveEarthMarkers(this.camera, w, h);
@@ -2652,6 +2806,11 @@ export class SceneManager {
       this.callbacks.onTelemetryTick(fps);
       if (this.cameraMode === 'flight') {
         this.callbacks.onFlightTelemetry?.(this.flightGearIndex, this.flightVelocity.length());
+      } else if (this.cameraMode === 'cupola') {
+        const cupolaInfo = this.computeCupolaState();
+        if (cupolaInfo) {
+          this.callbacks.onCupolaTelemetry?.(cupolaInfo);
+        }
       } else if (this.cameraMode === 'director') {
         const total = computeDirectorTotalDuration(this.directorKeyframes);
         const activeSample = sampleDirectorPose(

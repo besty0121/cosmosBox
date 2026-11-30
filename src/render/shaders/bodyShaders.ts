@@ -535,6 +535,157 @@ float sampleEarthCloudDensity(sampler2D cloudMap, vec2 uv, float time, float liv
 }
 `;
 
+const GLSL_LIVE_CLOUD_FIELD_HELPER = /* glsl */ `
+void shiftEarthSphereAndUv(
+  vec3 p3,
+  vec2 uv,
+  vec3 eLocal,
+  vec3 nLocal,
+  float dEastRad,
+  float dNorthRad,
+  out vec3 outP,
+  out vec2 outUv
+) {
+  outP = normalize(p3 + eLocal * dEastRad + nLocal * dNorthRad);
+  float cosLatSafe = max(0.28, length(p3.xz));
+  outUv = vec2(
+    fract(uv.x + dEastRad / (6.2831853 * cosLatSafe)),
+    clamp(uv.y + dNorthRad / 3.14159265, 0.004, 0.996)
+  );
+}
+
+vec3 computeLiveCloudWarp(vec3 p3, float uTime) {
+  return vec3(
+    snoise(p3 * 3.6 + vec3(uTime * 0.0016, 0.0, 0.0)),
+    snoise(p3 * 3.6 + vec3(4.2, -uTime * 0.0012, 1.7)),
+    snoise(p3 * 3.6 + vec3(-2.1, 3.3, uTime * 0.0016))
+  );
+}
+
+void evalLiveCloudDecks(
+  vec3 p3,
+  vec2 uv,
+  vec3 warp,
+  float uTime,
+  sampler2D uCloudMap,
+  sampler2D uLiveCoverMap,
+  sampler2D uGeoSatMaskMap,
+  float uHasGeoSat,
+  float uCloudSourceMode,
+  bool computeLow,
+  bool computeHigh,
+  out float outLowC,
+  out float outHighC,
+  out float outDiskMask,
+  out float outGeoChroma
+) {
+  outLowC = 0.0;
+  outHighC = 0.0;
+  outDiskMask = 0.0;
+  outGeoChroma = 0.0;
+
+  vec4 cov = texture2D(uLiveCoverMap, uv);
+  float totalCov = clamp(cov.r, 0.0, 1.0);
+  float lowCov = clamp(cov.g, 0.0, 1.0);
+  float midCov = clamp(cov.b, 0.0, 1.0);
+  float highCov = clamp(cov.a, 0.0, 1.0);
+
+  float satCov = 0.0;
+  float diskMask = 0.0;
+  if (uCloudSourceMode > 0.5 && uHasGeoSat > 0.5) {
+    vec4 gMask = texture2D(uGeoSatMaskMap, uv);
+    satCov = clamp(gMask.r, 0.0, 1.0);
+    diskMask = clamp(gMask.g, 0.0, 1.0);
+    outGeoChroma = clamp(gMask.b, 0.0, 1.0);
+    outDiskMask = diskMask;
+  }
+
+  float effCover = mix(totalCov, satCov, diskMask);
+  if (effCover < 0.015) return;
+
+  float lowEcmwf = clamp(max(lowCov, midCov * 0.85) * 0.88 + totalCov * 0.24, 0.0, totalCov);
+  float highEcmwf = clamp(highCov * 0.92 + max(0.0, totalCov - lowEcmwf) * 0.60, 0.0, 1.0);
+  float lowDeckCover = mix(lowEcmwf, smoothstep(0.16, 0.86, satCov), diskMask);
+  float highDeckCover = mix(highEcmwf, satCov * 0.86, diskMask);
+
+  float warpAmp = mix(0.115, 0.048, diskMask);
+  vec3 pWarped = p3 + warp * warpAmp;
+  vec2 wispUv = vec2(
+    fract(uv.x + warp.x * mix(0.018, 0.008, diskMask) - uTime * 0.00032),
+    clamp(uv.y + warp.y * mix(0.012, 0.005, diskMask), 0.005, 0.995)
+  );
+  float nasaWisp = texture2D(uCloudMap, wispUv).r;
+
+  if (computeLow && lowDeckCover > 0.015) {
+    float macroSwirl = 0.5 + 0.5 * fbm3(pWarped * 4.6);
+    float fineCumulus = 0.5 + 0.5 * fbm3(pWarped * 13.5 + warp * 0.35);
+    float ultraFine = 0.5 + 0.5 * snoise(pWarped * 27.0 - warp * 0.5);
+    float lowDetail = clamp(
+      macroSwirl * mix(0.32, 0.20, diskMask) +
+        fineCumulus * mix(0.24, 0.32, diskMask) +
+        ultraFine * 0.10 +
+        nasaWisp * mix(0.34, 0.38, diskMask),
+      0.0,
+      1.0
+    );
+    float lowLo = mix(0.78, 0.14, lowDeckCover);
+    float lowHi = lowLo + 0.36;
+    float lowCap = mix(0.68, 0.95, clamp(lowDeckCover * 0.85 + effCover * 0.25, 0.0, 1.0));
+    outLowC = smoothstep(lowLo, lowHi, lowDetail) * smoothstep(0.025, 0.20, lowDeckCover) * lowCap;
+  }
+
+  if (computeHigh && highDeckCover > 0.015) {
+    vec3 pCirrus = vec3(pWarped.x * 6.8, pWarped.y * 14.5, pWarped.z * 6.8);
+    float cirrusFbm = 0.5 + 0.5 * fbm3(pCirrus + warp * 0.45);
+    float cirrusDetail = clamp(cirrusFbm * 0.68 + nasaWisp * 0.32, 0.0, 1.0);
+    float hiLo = mix(0.84, 0.22, highDeckCover);
+    float hiHi = hiLo + 0.46;
+    outHighC = smoothstep(hiLo, hiHi, cirrusDetail) * smoothstep(0.03, 0.24, highDeckCover) * mix(0.42, 0.66, highDeckCover);
+  }
+}
+
+float evalLiveCloudDensityFast(
+  vec3 p3,
+  vec2 uv,
+  vec3 warp,
+  float uTime,
+  sampler2D uCloudMap,
+  sampler2D uLiveCoverMap,
+  sampler2D uGeoSatMaskMap,
+  float uHasGeoSat,
+  float uCloudSourceMode
+) {
+  float totalCov = clamp(texture2D(uLiveCoverMap, uv).r, 0.0, 1.0);
+  float satCov = 0.0;
+  float diskMask = 0.0;
+  if (uCloudSourceMode > 0.5 && uHasGeoSat > 0.5) {
+    vec4 gMask = texture2D(uGeoSatMaskMap, uv);
+    satCov = clamp(gMask.r, 0.0, 1.0);
+    diskMask = clamp(gMask.g, 0.0, 1.0);
+  }
+  float effCover = mix(totalCov, satCov, diskMask);
+  if (effCover < 0.015) return 0.0;
+
+  vec3 pWarped = p3 + warp * mix(0.115, 0.048, diskMask);
+  float n1 = 0.5 + 0.5 * snoise(pWarped * 4.6);
+  float n2 = 0.5 + 0.5 * snoise(pWarped * 13.5 + warp * 0.35);
+  vec2 wispUv = vec2(
+    fract(uv.x + warp.x * mix(0.018, 0.008, diskMask) - uTime * 0.00032),
+    clamp(uv.y + warp.y * mix(0.012, 0.005, diskMask), 0.005, 0.995)
+  );
+  float nasaWisp = texture2D(uCloudMap, wispUv).r;
+  float detail = clamp(
+    n1 * mix(0.36, 0.24, diskMask) +
+      n2 * mix(0.28, 0.36, diskMask) +
+      nasaWisp * mix(0.36, 0.40, diskMask),
+    0.0,
+    1.0
+  );
+  float lo = mix(0.78, 0.14, effCover);
+  return smoothstep(lo, lo + 0.38, detail) * smoothstep(0.025, 0.20, effCover) * mix(0.62, 0.94, effCover);
+}
+`;
+
 const GLSL_EARTH_LIGHTNING_HELPER = /* glsl */ `
 float earthLightHash(vec2 p) {
   return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
@@ -646,8 +797,10 @@ export function createTexturedEarthMaterial(
       uniform int uStarCount;
       uniform vec3 uStarPositions[${MAX_STAR_LIGHTS}];
       uniform vec3 uStarColors[${MAX_STAR_LIGHTS}];
+      ${GLSL_NOISE_LIB}
       ${GLSL_ECLIPSE_HELPER}
       ${GLSL_EARTH_CLOUD_HELPER}
+      ${GLSL_LIVE_CLOUD_FIELD_HELPER}
       ${GLSL_EARTH_LIGHTNING_HELPER}
 
       varying vec2 vUv;
@@ -734,19 +887,80 @@ export function createTexturedEarthMaterial(
           specStrength = mix(specStrength, 0.28, iceMask * freezeFactor);
         }
 
-        // Sun-directional cloud shadow sampled along star-ward UV shift
-        vec2 sunShadowUv = vec2(0.0022, 0.0012);
-        if (uStarCount > 0) {
-          vec3 L0 = normalize(uStarPositions[0] - vWorldPos);
-          float cosLatSafe = max(0.35, length(vLocalPos.xz));
-          sunShadowUv = vec2(
-            dot(L0, vEastWorld) * (0.0036 / cosLatSafe),
-            dot(L0, vNorthWorld) * 0.0032
+        // Sun-directional cloud shadow (1:1 aligned dual-height shadows in Live Earth mode!)
+        float cloudShadowSample = 0.0;
+        vec3 L0 = uStarCount > 0 ? normalize(uStarPositions[0] - vWorldPos) : normalize(vec3(1.0, 0.55, 0.75));
+        float ndl0 = dot(baseN, L0);
+        if (uLiveCloudMode < 0.5) {
+          vec2 sunShadowUv = vec2(0.0022, 0.0012);
+          if (uStarCount > 0) {
+            float cosLatSafe = max(0.35, length(vLocalPos.xz));
+            sunShadowUv = vec2(
+              dot(L0, vEastWorld) * (0.0036 / cosLatSafe),
+              dot(L0, vNorthWorld) * 0.0032
+            );
+          }
+          cloudShadowSample = sampleEarthShadowCover(vUv + sunShadowUv);
+        } else if (ndl0 > -0.10) {
+          vec3 p3 = normalize(vLocalPos);
+          vec3 eLocal = length(p3.xz) > 1e-4 ? normalize(vec3(p3.z, 0.0, -p3.x)) : vec3(0.0, 0.0, -1.0);
+          vec3 nLocal = normalize(cross(p3, eLocal));
+          float sunShiftRad = clamp(0.011 / max(ndl0, 0.24), 0.010, 0.036);
+          float lEast = dot(L0, vEastWorld);
+          float lNorth = dot(L0, vNorthWorld);
+          vec3 warp = computeLiveCloudWarp(p3, uTime);
+
+          vec3 pShadLow;
+          vec2 uvShadLow;
+          shiftEarthSphereAndUv(
+            p3,
+            vUv,
+            eLocal,
+            nLocal,
+            lEast * sunShiftRad * 0.72,
+            lNorth * sunShiftRad * 0.72,
+            pShadLow,
+            uvShadLow
           );
+          float lowShad = evalLiveCloudDensityFast(
+            pShadLow,
+            uvShadLow,
+            warp,
+            uTime,
+            uCloudMap,
+            uLiveCoverMap,
+            uGeoSatMaskMap,
+            uHasGeoSat,
+            uCloudSourceMode
+          );
+
+          vec3 pShadHigh;
+          vec2 uvShadHigh;
+          shiftEarthSphereAndUv(
+            p3,
+            vUv,
+            eLocal,
+            nLocal,
+            lEast * sunShiftRad * 1.28,
+            lNorth * sunShiftRad * 1.28,
+            pShadHigh,
+            uvShadHigh
+          );
+          float highShad = evalLiveCloudDensityFast(
+            pShadHigh,
+            uvShadHigh,
+            warp,
+            uTime,
+            uCloudMap,
+            uLiveCoverMap,
+            uGeoSatMaskMap,
+            uHasGeoSat,
+            uCloudSourceMode
+          );
+          cloudShadowSample = clamp(lowShad * 0.82 + highShad * 0.38, 0.0, 1.0);
         }
-        float cloudBase = sampleEarthShadowCover(vUv);
-        float cloudShadowSample = sampleEarthShadowCover(vUv + sunShadowUv);
-        float cloudShadow = 1.0 - cloudShadowSample * clamp(uAtmosphere * 0.42, 0.0, 0.48) * (1.0 - lavaFactor);
+        float shadowStrength = clamp(uAtmosphere * (uLiveCloudMode > 0.5 ? 0.54 : 0.42), 0.0, 0.58);
+        float cloudShadow = 1.0 - cloudShadowSample * shadowStrength * (1.0 - lavaFactor);
 
         // Multi-star physical lighting + realistic GGX ocean sun-glint + Rayleigh sunset terminator
         vec3 litColor = albedo * 0.012;
@@ -802,6 +1016,7 @@ export function createTexturedEarthMaterial(
             stormPot = heavyRain * convBelt;
           } else {
             float offBelt = 1.0 - smoothstep(0.42, 0.68, lat);
+            float cloudBase = sampleEarthShadowCover(vUv);
             stormPot = smoothstep(0.78, 0.94, cloudBase) * offBelt;
           }
           if (stormPot > 0.04) {
@@ -906,6 +1121,7 @@ export function createCloudLayerMaterial(
       ${GLSL_NOISE_LIB}
       ${GLSL_ECLIPSE_HELPER}
       ${GLSL_EARTH_CLOUD_HELPER}
+      ${GLSL_LIVE_CLOUD_FIELD_HELPER}
       ${GLSL_EARTH_LIGHTNING_HELPER}
 
       varying vec2 vUv;
@@ -917,13 +1133,18 @@ export function createCloudLayerMaterial(
 
       void main() {
         vec3 N = normalize(vNormalWorld);
+        vec3 V = normalize(cameraPosition - vWorldPos);
         vec4 precipSample = uHasPrecipMap > 0.5 ? texture2D(uPrecipMap, vUv) : vec4(0.0);
         float hasPrecipVis = (uShowPrecipOverlay > 0.5 && uHasPrecipMap > 0.5)
           ? smoothstep(0.04, 0.18, precipSample.a)
           : 0.0;
 
         float c = 0.0;
+        float lowC = 0.0;
+        float highC = 0.0;
         vec3 cloudN = N;
+        float selfShadow = 1.0;
+        float highOverLowShadow = 1.0;
         float geoSatMaskVis = 0.0;
         float geoSatChroma = 0.0;
         vec4 geoSatColor = vec4(0.0);
@@ -936,83 +1157,168 @@ export function createCloudLayerMaterial(
           float cS = sampleEarthCloudDensity(uCloudMap, vUv - vec2(0.0, 0.0014), uTime, 0.0);
           cloudN = normalize(N - vEastWorld * ((cE - cW) * 1.45) - vNorthWorld * ((cN - cS) * 1.45));
         } else {
-          vec4 cov = texture2D(uLiveCoverMap, vUv);
-          float totalCov = cov.r;
-          float lowCov = cov.g;
-          float highCov = cov.a;
-          float targetCover = clamp(totalCov, 0.0, 1.0);
+          vec3 p3 = normalize(vLocalPos);
+          vec3 eLocal = length(p3.xz) > 1e-4 ? normalize(vec3(p3.z, 0.0, -p3.x)) : vec3(0.0, 0.0, -1.0);
+          vec3 nLocal = normalize(cross(p3, eLocal));
+          float vDotN = max(dot(N, V), 0.30);
+          vec2 parTan = vec2(dot(V, vEastWorld), dot(V, vNorthWorld)) / vDotN;
+          float parLen = length(parTan);
+          if (parLen > 2.2) parTan *= 2.2 / parLen;
 
-          float satCov = 0.0;
-          float diskMask = 0.0;
-          if (uCloudSourceMode > 0.5 && uHasGeoSat > 0.5) {
-            vec4 gMask = texture2D(uGeoSatMaskMap, vUv);
-            satCov = gMask.r;
-            diskMask = gMask.g;
-            geoSatChroma = gMask.b;
-            geoSatMaskVis = diskMask;
+          vec3 pLow;
+          vec2 uvLow;
+          shiftEarthSphereAndUv(p3, vUv, eLocal, nLocal, -parTan.x * 0.0055, -parTan.y * 0.0055, pLow, uvLow);
+          vec3 pHigh;
+          vec2 uvHigh;
+          shiftEarthSphereAndUv(p3, vUv, eLocal, nLocal, parTan.x * 0.0045, parTan.y * 0.0045, pHigh, uvHigh);
+
+          vec3 warp = computeLiveCloudWarp(p3, uTime);
+          float unusedHigh = 0.0;
+          float diskMaskLow = 0.0;
+          float geoChromaLow = 0.0;
+          evalLiveCloudDecks(
+            pLow,
+            uvLow,
+            warp,
+            uTime,
+            uCloudMap,
+            uLiveCoverMap,
+            uGeoSatMaskMap,
+            uHasGeoSat,
+            uCloudSourceMode,
+            true,
+            false,
+            lowC,
+            unusedHigh,
+            diskMaskLow,
+            geoChromaLow
+          );
+
+          float unusedLow = 0.0;
+          float diskMaskHigh = 0.0;
+          float geoChromaHigh = 0.0;
+          evalLiveCloudDecks(
+            pHigh,
+            uvHigh,
+            warp,
+            uTime,
+            uCloudMap,
+            uLiveCoverMap,
+            uGeoSatMaskMap,
+            uHasGeoSat,
+            uCloudSourceMode,
+            false,
+            true,
+            unusedLow,
+            highC,
+            diskMaskHigh,
+            geoChromaHigh
+          );
+
+          geoSatMaskVis = max(diskMaskLow, diskMaskHigh);
+          geoSatChroma = max(geoChromaLow, geoChromaHigh);
+          c = clamp(lowC + highC * (1.0 - lowC * 0.62), 0.0, 1.0);
+
+          if (c < 0.015 && hasPrecipVis < 0.015 && (uCloudSourceMode < 1.5 || geoSatMaskVis < 0.01)) {
+            discard;
           }
-
-          float effCover = mix(targetCover, satCov, diskMask);
-          if (effCover < 0.020 && hasPrecipVis < 0.015) discard;
-
-          if (diskMask > 0.005 && uCloudSourceMode > 1.5) {
+          if (geoSatMaskVis > 0.005 && uCloudSourceMode > 1.5) {
             geoSatColor = texture2D(uGeoSatColorMap, vUv);
           }
 
-          // Unified volumetric 3D sphere-space curl-warped cumulus + ultra-fine wisps + NASA 2K microstructure
-          // (tighter warp inside GeoSat disks keeps satellite fronts crisp while feathering edges naturally)
-          vec3 p3 = normalize(vLocalPos);
-          vec3 warp = vec3(
-            snoise(p3 * 3.8 + vec3(uTime * 0.0018, 0.0, 0.0)),
-            snoise(p3 * 3.8 + vec3(4.2, -uTime * 0.0014, 1.7)),
-            snoise(p3 * 3.8 + vec3(-2.1, 3.3, uTime * 0.0018))
-          );
-          float warpAmp = mix(0.13, 0.055, diskMask);
-          vec3 pWarped = p3 + warp * warpAmp;
-          float macroSwirl = 0.5 + 0.5 * fbm3(pWarped * 4.8);
-          float fineCumulus = 0.5 + 0.5 * fbm3(pWarped * 13.5 + warp * 0.4);
-          float ultraFine = 0.5 + 0.5 * fbm3(pWarped * 28.0 - warp * 0.6);
-          float uvWarpX = mix(0.022, 0.010, diskMask);
-          float uvWarpY = mix(0.014, 0.006, diskMask);
-          vec2 wispUv = vec2(
-            vUv.x + warp.x * uvWarpX - uTime * 0.00035,
-            clamp(vUv.y + warp.y * uvWarpY, 0.005, 0.995)
-          );
-          float nasaWisp = texture2D(uCloudMap, wispUv).r;
-          float detailField = clamp(
-            macroSwirl * mix(0.36, 0.22, diskMask)
-              + fineCumulus * mix(0.30, 0.38, diskMask)
-              + ultraFine * mix(0.14, 0.20, diskMask)
-              + nasaWisp * 0.20,
-            0.0,
-            1.0
-          );
+          vec3 L0 = uStarCount > 0 ? normalize(uStarPositions[0] - vWorldPos) : normalize(vec3(1.0, 0.55, 0.75));
+          float ndl0 = dot(N, L0);
+          if (c > 0.018 && (uStarCount == 0 || ndl0 > -0.18)) {
+            float c0 = evalLiveCloudDensityFast(
+              pLow,
+              uvLow,
+              warp,
+              uTime,
+              uCloudMap,
+              uLiveCoverMap,
+              uGeoSatMaskMap,
+              uHasGeoSat,
+              uCloudSourceMode
+            );
+            vec3 pE;
+            vec2 uvE;
+            shiftEarthSphereAndUv(pLow, uvLow, eLocal, nLocal, 0.0026, 0.0, pE, uvE);
+            float cE = evalLiveCloudDensityFast(
+              pE,
+              uvE,
+              warp,
+              uTime,
+              uCloudMap,
+              uLiveCoverMap,
+              uGeoSatMaskMap,
+              uHasGeoSat,
+              uCloudSourceMode
+            );
+            vec3 pN;
+            vec2 uvN;
+            shiftEarthSphereAndUv(pLow, uvLow, eLocal, nLocal, 0.0, 0.0026, pN, uvN);
+            float cN = evalLiveCloudDensityFast(
+              pN,
+              uvN,
+              warp,
+              uTime,
+              uCloudMap,
+              uLiveCoverMap,
+              uGeoSatMaskMap,
+              uHasGeoSat,
+              uCloudSourceMode
+            );
+            float dE = (cE - c0) * 2.15;
+            float dN = (cN - c0) * 2.15;
+            if (geoSatMaskVis > 0.01) {
+              float sE = texture2D(uGeoSatMaskMap, uvLow + vec2(0.0020, 0.0)).r;
+              float sW = texture2D(uGeoSatMaskMap, uvLow - vec2(0.0020, 0.0)).r;
+              float sN = texture2D(uGeoSatMaskMap, vec2(uvLow.x, clamp(uvLow.y + 0.0040, 0.002, 0.998))).r;
+              float sS = texture2D(uGeoSatMaskMap, vec2(uvLow.x, clamp(uvLow.y - 0.0040, 0.002, 0.998))).r;
+              dE += (sE - sW) * 0.45 * geoSatMaskVis;
+              dN += (sN - sS) * 0.45 * geoSatMaskVis;
+            }
+            cloudN = normalize(N - vEastWorld * dE - vNorthWorld * dN);
 
-          float lowThresh = mix(0.80, 0.14, effCover);
-          float highThresh = lowThresh + mix(0.32, 0.52, clamp(highCov, 0.0, 1.0));
-          float densityCap = mix(
-            0.54,
-            0.90,
-            clamp(mix(lowCov, satCov, diskMask) * 0.75 + effCover * 0.35, 0.0, 1.0)
-          );
-          c = smoothstep(lowThresh, highThresh, detailField) * smoothstep(0.03, 0.22, effCover) * densityCap;
+            float lEast = dot(L0, vEastWorld);
+            float lNorth = dot(L0, vNorthWorld);
+            vec3 pSun1;
+            vec2 uvSun1;
+            shiftEarthSphereAndUv(pLow, uvLow, eLocal, nLocal, lEast * 0.0038, lNorth * 0.0038, pSun1, uvSun1);
+            float cSun1 = evalLiveCloudDensityFast(
+              pSun1,
+              uvSun1,
+              warp,
+              uTime,
+              uCloudMap,
+              uLiveCoverMap,
+              uGeoSatMaskMap,
+              uHasGeoSat,
+              uCloudSourceMode
+            );
+            vec3 pSun2;
+            vec2 uvSun2;
+            shiftEarthSphereAndUv(pLow, uvLow, eLocal, nLocal, lEast * 0.0108, lNorth * 0.0108, pSun2, uvSun2);
+            float cSun2 = evalLiveCloudDensityFast(
+              pSun2,
+              uvSun2,
+              warp,
+              uTime,
+              uCloudMap,
+              uLiveCoverMap,
+              uGeoSatMaskMap,
+              uHasGeoSat,
+              uCloudSourceMode
+            );
+            float sunDepth = max(0.0, cSun1 - c0 * 0.35) * 0.72 + cSun2 * 0.55 + highC * 0.28;
+            selfShadow = mix(0.46, 1.04, exp(-sunDepth * 1.55));
 
-          vec3 eLocal = length(p3.xz) > 1e-4 ? normalize(vec3(p3.z, 0.0, -p3.x)) : vec3(0.0, 0.0, -1.0);
-          vec3 nLocal = normalize(cross(p3, eLocal));
-          float h0 = fbm3(pWarped * 8.5);
-          float hE = fbm3((pWarped + eLocal * 0.016) * 8.5);
-          float hN = fbm3((pWarped + nLocal * 0.016) * 8.5);
-          float dE = (hE - h0) * 1.15;
-          float dN = (hN - h0) * 1.15;
-          if (diskMask > 0.01) {
-            float sE = texture2D(uGeoSatMaskMap, vUv + vec2(0.0020, 0.0)).r;
-            float sW = texture2D(uGeoSatMaskMap, vUv - vec2(0.0020, 0.0)).r;
-            float sN = texture2D(uGeoSatMaskMap, vec2(vUv.x, clamp(vUv.y + 0.0040, 0.002, 0.998))).r;
-            float sS = texture2D(uGeoSatMaskMap, vec2(vUv.x, clamp(vUv.y - 0.0040, 0.002, 0.998))).r;
-            dE += (sE - sW) * 0.35 * diskMask;
-            dN += (sN - sS) * 0.35 * diskMask;
+            vec3 pHiSun;
+            vec2 uvHiSun;
+            shiftEarthSphereAndUv(pHigh, uvHigh, eLocal, nLocal, lEast * 0.0075, lNorth * 0.0075, pHiSun, uvHiSun);
+            float hiCovSun = texture2D(uLiveCoverMap, uvHiSun).a;
+            highOverLowShadow = 1.0 - clamp(hiCovSun * lowC * 0.24, 0.0, 0.24);
           }
-          cloudN = normalize(N - vEastWorld * dE - vNorthWorld * dN);
         }
 
         float heatBurnOff = 1.0 - smoothstep(780.0, 1150.0, uTemperature);
@@ -1020,7 +1326,7 @@ export function createCloudLayerMaterial(
           ? clamp(geoSatChroma * 0.92 + smoothstep(0.18, 0.72, c) * 0.35, 0.0, 0.94)
           : 0.0;
         float alphaField = clamp(max(c, irThermalVis * 0.65), 0.0, 1.0);
-        float baseAlpha = pow(max(1e-4, alphaField), 0.92) * smoothstep(0.015, 0.09, alphaField) * clamp(uAtmosphere * 0.90, 0.0, 0.94);
+        float baseAlpha = pow(max(1e-4, alphaField), 0.90) * smoothstep(0.015, 0.085, alphaField) * clamp(uAtmosphere * 0.92, 0.0, 0.95);
         float alpha = max(baseAlpha, hasPrecipVis * 0.88) * heatBurnOff;
         if (alpha < 0.015) discard;
 
@@ -1032,20 +1338,40 @@ export function createCloudLayerMaterial(
           vec3 L = normalize(uStarPositions[i] - vWorldPos);
           float ndl = dot(N, L);
           maxDay = max(maxDay, smoothstep(-0.14, 0.22, ndl));
-          float horizonMask = smoothstep(-0.14, 0.16, ndl);
           float bumpDiff = clamp((dot(cloudN, L) + 0.16) / 1.16, 0.0, 1.0);
-          vec3 cloudShade = mix(vec3(0.74, 0.80, 0.89), cloudBase, smoothstep(0.10, 0.86, bumpDiff));
-          float diff = clamp((ndl + 0.14) / 1.14, 0.0, 1.0) * horizonMask;
-          // Warm sunset glow on high cloud tops along the twilight terminator
-          float sunset = exp(-pow((ndl - 0.02) * 8.5, 2.0));
-          vec3 tinted = mix(cloudShade, vec3(1.0, 0.52, 0.24), sunset * 0.52);
+          vec3 tinted;
+          float diff;
+          if (uLiveCloudMode < 0.5) {
+            float horizonMask = smoothstep(-0.14, 0.16, ndl);
+            vec3 cloudShade = mix(vec3(0.74, 0.80, 0.89), cloudBase, smoothstep(0.10, 0.86, bumpDiff));
+            diff = clamp((ndl + 0.14) / 1.14, 0.0, 1.0) * horizonMask;
+            float sunset = exp(-pow((ndl - 0.02) * 8.5, 2.0));
+            tinted = mix(cloudShade, vec3(1.0, 0.52, 0.24), sunset * 0.52);
+          } else {
+            vec3 cloudTopCol = vec3(1.00, 1.01, 1.03);
+            vec3 cloudValleyCol = vec3(0.48, 0.56, 0.69);
+            float relief = clamp(smoothstep(0.06, 0.86, bumpDiff) * mix(1.0, selfShadow, i == 0 ? 1.0 : 0.35), 0.0, 1.12);
+            vec3 cloudShade = mix(cloudValleyCol, cloudTopCol, relief);
+            if (i == 0) cloudShade *= highOverLowShadow;
+            float fwd = pow(max(1e-4, dot(-V, L)), 4.0) * (1.0 - c * 0.55) * 0.22;
+            cloudShade += vec3(0.98, 0.99, 1.02) * fwd;
+            float sunsetCenter = mix(0.02, -0.025, highC);
+            float sunset = exp(-pow((ndl - sunsetCenter) * 8.2, 2.0));
+            float highHorizonBoost = mix(0.14, 0.24, highC);
+            diff = clamp((ndl + highHorizonBoost) / (1.0 + highHorizonBoost), 0.0, 1.0) * smoothstep(-0.14 - highC * 0.04, 0.16, ndl);
+            tinted = mix(cloudShade, vec3(1.0, 0.50, 0.22), sunset * mix(0.46, 0.68, highC));
+          }
           vec3 eclipse = computeEclipseTransmit(vWorldPos, uStarPositions[i], uStarRadii[i]);
           lit += tinted * diff * uStarColors[i] * eclipse * 1.18;
         }
         if (uStarCount == 0) {
           vec3 defaultL = normalize(vec3(1.0, 0.55, 0.75));
           float bDiff = clamp((dot(cloudN, defaultL) + 0.16) / 1.16, 0.15, 1.0);
-          lit = mix(vec3(0.74, 0.80, 0.89), cloudBase, bDiff) * max(dot(N, defaultL), 0.15);
+          if (uLiveCloudMode < 0.5) {
+            lit = mix(vec3(0.74, 0.80, 0.89), cloudBase, bDiff) * max(dot(N, defaultL), 0.15);
+          } else {
+            lit = mix(vec3(0.48, 0.56, 0.69), vec3(1.00, 1.01, 1.03), bDiff * selfShadow * highOverLowShadow) * max(dot(N, defaultL), 0.15);
+          }
           maxDay = 1.0;
         }
 

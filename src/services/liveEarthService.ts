@@ -3,6 +3,8 @@ import {
   EarthWeatherProbe,
   LiveEarthEvent,
   LiveEarthEventCategory,
+  LiveEarthQuake,
+  LiveEarthSatelliteOmm,
   LiveEarthTelemetry,
   LiveEarthVisualConfig,
 } from '../types/cosmos';
@@ -11,6 +13,9 @@ export const DEFAULT_LIVE_EARTH_CONFIG: LiveEarthVisualConfig = {
   active: false,
   utcSync: true,
   cloudSource: 'ecmwf',
+  showWindStreams: true,
+  showSatellites: true,
+  showQuakes: true,
   showPrecipRadar: false,
   showEvents: true,
   lightningEnabled: true,
@@ -20,14 +25,21 @@ export const DEFAULT_LIVE_EARTH_TELEMETRY: LiveEarthTelemetry = {
   loading: false,
   lastUpdatedIso: null,
   cloudsStatus: 'idle',
+  windStatus: 'idle',
   geoSatStatus: 'idle',
   precipStatus: 'idle',
   spaceWeatherStatus: 'idle',
   eventsStatus: 'idle',
+  satellitesStatus: 'idle',
+  quakesStatus: 'idle',
   ecmwfObservedAt: null,
   geoSatObservedAt: null,
   precipObservedAt: null,
   eventsLatestAt: null,
+  satellitesUpdatedAt: null,
+  satelliteCount: 0,
+  quakesLatestAt: null,
+  quakeCount: 0,
   kpIndex: null,
   kpObservedAt: null,
   ovationTime: null,
@@ -271,12 +283,14 @@ function catmullRom(p0: number, p1: number, p2: number, p3: number, t: number): 
 export interface LiveCloudGridResult {
   tex: THREE.DataTexture;
   coverGrid128x64: Uint8Array;
+  windGrid128x64: Float32Array;
   observedAt: string | null;
 }
 
 let ecmwfCloudCache: {
   fetchedAt: number;
   coverGrid128x64: Uint8Array;
+  windGrid128x64: Float32Array;
   observedAt: string | null;
 } | null = null;
 
@@ -294,9 +308,9 @@ function createEcmwfDataTexture(buf: Uint8Array): THREE.DataTexture {
 }
 
 /**
- * Seamless global 3-layer real-time cloud cover map via Open-Meteo ECMWF/GFS 10°×10° batch grid
- * (36×17 = 612 pts fetched in 2 parallel batches), bicubically upsampled to a periodic 128×64 RGBA
- * DataTexture (R=total, G=low, B=mid, A=high). Eliminates swath seams & snow false-positives.
+ * Seamless global 3-layer cloud cover + 10m wind vector map via Open-Meteo ECMWF/GFS 10°×10°
+ * batch grid (36×17 = 612 pts fetched in 2 parallel batches), bicubically upsampled to 128×64
+ * RGBA cloud DataTexture + 128×64 [uEast, vNorth] km/h Float32 wind array.
  */
 export async function fetchLiveCloudTexture(forceRefresh = false): Promise<LiveCloudGridResult | null> {
   if (
@@ -308,6 +322,7 @@ export async function fetchLiveCloudTexture(forceRefresh = false): Promise<LiveC
     return {
       tex: createEcmwfDataTexture(clonedBuf),
       coverGrid128x64: clonedBuf,
+      windGrid128x64: new Float32Array(ecmwfCloudCache.windGrid128x64),
       observedAt: ecmwfCloudCache.observedAt,
     };
   }
@@ -328,7 +343,7 @@ export async function fetchLiveCloudTexture(forceRefresh = false): Promise<LiveC
     }
     return (
       `https://api.open-meteo.com/v1/forecast?latitude=${lats.join(',')}&longitude=${lons.join(',')}` +
-      '&current=cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high'
+      '&current=cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,wind_speed_10m,wind_direction_10m'
     );
   };
 
@@ -339,6 +354,8 @@ export async function fetchLiveCloudTexture(forceRefresh = false): Promise<LiveC
       cloud_cover_low?: number;
       cloud_cover_mid?: number;
       cloud_cover_high?: number;
+      wind_speed_10m?: number;
+      wind_direction_10m?: number;
     };
   };
 
@@ -364,6 +381,7 @@ export async function fetchLiveCloudTexture(forceRefresh = false): Promise<LiveC
       return {
         tex: createEcmwfDataTexture(staleBuf),
         coverGrid128x64: staleBuf,
+        windGrid128x64: new Float32Array(ecmwfCloudCache.windGrid128x64),
         observedAt: ecmwfCloudCache.observedAt,
       };
     }
@@ -371,8 +389,9 @@ export async function fetchLiveCloudTexture(forceRefresh = false): Promise<LiveC
   }
   const parsed = [...batchA, ...batchB];
 
-  // Grid stored row-major [row][col][4]: total, low, mid, high in [0..1]
+  // Grid stored row-major [row][col][4] for cloud fractions, [row][col][2] for [uEast, vNorth] km/h
   const grid = new Float32Array(ROWS_WITH_POLES * COLS * 4);
+  const wGrid = new Float32Array(ROWS_WITH_POLES * COLS * 2);
   let observedAt: string | null = null;
   for (let r = 0; r < LAT_BANDS.length; r++) {
     const destRow = r + 1;
@@ -386,6 +405,13 @@ export async function fetchLiveCloudTexture(forceRefresh = false): Promise<LiveC
       grid[base + 1] = clamp01(Number(cur?.cloud_cover_low ?? cur?.cloud_cover ?? 0) / 100);
       grid[base + 2] = clamp01(Number(cur?.cloud_cover_mid ?? 0) / 100);
       grid[base + 3] = clamp01(Number(cur?.cloud_cover_high ?? 0) / 100);
+
+      // Convert meteorological FROM-direction to East/North vector components in km/h
+      const wspd = Number(cur?.wind_speed_10m ?? 0);
+      const wdirRad = (Number(cur?.wind_direction_10m ?? 0) * Math.PI) / 180;
+      const wBase = (destRow * COLS + c) * 2;
+      wGrid[wBase] = Number.isFinite(wspd) ? -wspd * Math.sin(wdirRad) : 0;
+      wGrid[wBase + 1] = Number.isFinite(wspd) ? -wspd * Math.cos(wdirRad) : 0;
     }
   }
 
@@ -405,15 +431,22 @@ export async function fetchLiveCloudTexture(forceRefresh = false): Promise<LiveC
     }
   }
 
-  // Periodic Catmull-Rom bicubic upsample to 128x64 RGBA DataTexture (u=0 -> -180W, v=0 -> -90S)
+  // Periodic Catmull-Rom bicubic upsample to 128x64 RGBA DataTexture & wind vector grid
   const outW = 128;
   const outH = 64;
   const outBuf = new Uint8Array(outW * outH * 4);
+  const windGrid128x64 = new Float32Array(outW * outH * 2);
 
-  const sampleCell = (r: number, c: number, ch: number): number => {
+  const sampleGridCell = (
+    src: Float32Array,
+    stride: number,
+    r: number,
+    c: number,
+    ch: number
+  ): number => {
     const rr = Math.max(0, Math.min(ROWS_WITH_POLES - 1, r));
     const cc = ((c % COLS) + COLS) % COLS;
-    return grid[(rr * COLS + cc) * 4 + ch];
+    return src[(rr * COLS + cc) * stride + ch];
   };
 
   for (let y = 0; y < outH; y++) {
@@ -432,14 +465,28 @@ export async function fetchLiveCloudTexture(forceRefresh = false): Promise<LiveC
       for (let ch = 0; ch < 4; ch++) {
         const rowVals: [number, number, number, number] = [0, 0, 0, 0];
         for (let dy = -1; dy <= 2; dy++) {
-          const p0 = sampleCell(r1 + dy, c1 - 1, ch);
-          const p1 = sampleCell(r1 + dy, c1, ch);
-          const p2 = sampleCell(r1 + dy, c1 + 1, ch);
-          const p3 = sampleCell(r1 + dy, c1 + 2, ch);
+          const p0 = sampleGridCell(grid, 4, r1 + dy, c1 - 1, ch);
+          const p1 = sampleGridCell(grid, 4, r1 + dy, c1, ch);
+          const p2 = sampleGridCell(grid, 4, r1 + dy, c1 + 1, ch);
+          const p3 = sampleGridCell(grid, 4, r1 + dy, c1 + 2, ch);
           rowVals[dy + 1] = catmullRom(p0, p1, p2, p3, tx);
         }
         const val = clamp01(catmullRom(rowVals[0], rowVals[1], rowVals[2], rowVals[3], ty));
         outBuf[outIdx + ch] = Math.round(val * 255);
+      }
+
+      const wOutIdx = (y * outW + x) * 2;
+      for (let wCh = 0; wCh < 2; wCh++) {
+        const rowVals: [number, number, number, number] = [0, 0, 0, 0];
+        for (let dy = -1; dy <= 2; dy++) {
+          const p0 = sampleGridCell(wGrid, 2, r1 + dy, c1 - 1, wCh);
+          const p1 = sampleGridCell(wGrid, 2, r1 + dy, c1, wCh);
+          const p2 = sampleGridCell(wGrid, 2, r1 + dy, c1 + 1, wCh);
+          const p3 = sampleGridCell(wGrid, 2, r1 + dy, c1 + 2, wCh);
+          rowVals[dy + 1] = catmullRom(p0, p1, p2, p3, tx);
+        }
+        const wVal = catmullRom(rowVals[0], rowVals[1], rowVals[2], rowVals[3], ty);
+        windGrid128x64[wOutIdx + wCh] = Math.max(-160, Math.min(160, wVal));
       }
     }
   }
@@ -447,9 +494,15 @@ export async function fetchLiveCloudTexture(forceRefresh = false): Promise<LiveC
   ecmwfCloudCache = {
     fetchedAt: Date.now(),
     coverGrid128x64: new Uint8Array(outBuf),
+    windGrid128x64: new Float32Array(windGrid128x64),
     observedAt,
   };
-  return { tex: createEcmwfDataTexture(outBuf), coverGrid128x64: outBuf, observedAt };
+  return {
+    tex: createEcmwfDataTexture(outBuf),
+    coverGrid128x64: outBuf,
+    windGrid128x64,
+    observedAt,
+  };
 }
 
 /**
@@ -913,7 +966,8 @@ export async function fetchPointWeather(
   lat: number,
   lon: number,
   labelOverride?: string,
-  eventMeta?: { title: string; category: LiveEarthEventCategory }
+  eventMeta?: { title: string; category: LiveEarthEventCategory },
+  quakeMeta?: EarthWeatherProbe['quakeMeta']
 ): Promise<EarthWeatherProbe> {
   const label = labelOverride ?? matchNearestCityLabel(lat, lon);
   const localSolarTime = formatLocalSolarTime(lon);
@@ -926,6 +980,7 @@ export async function fetchPointWeather(
       localSolarTime,
       eventTitle: eventMeta?.title,
       eventCategory: eventMeta?.category,
+      quakeMeta,
     };
   }
 
@@ -948,6 +1003,7 @@ export async function fetchPointWeather(
       error: '实时气象站连接超时，当前处于离线状态',
       eventTitle: eventMeta?.title,
       eventCategory: eventMeta?.category,
+      quakeMeta,
     };
   }
 
@@ -995,6 +1051,7 @@ export async function fetchPointWeather(
       observedTime: c.time,
       eventTitle: eventMeta?.title,
       eventCategory: eventMeta?.category,
+      quakeMeta,
     };
     pointWeatherCache.set(cacheKey, { fetchedAt: Date.now(), data: probe });
     return probe;
@@ -1008,6 +1065,363 @@ export async function fetchPointWeather(
       error: '气象数据解析失败',
       eventTitle: eventMeta?.title,
       eventCategory: eventMeta?.category,
+      quakeMeta,
     };
+  }
+}
+
+// ============================================================================
+// LEO SPACE STATIONS (CelesTrak OMM + Kepler/J2 Propagator) & USGS EARTHQUAKES
+// ============================================================================
+
+const GM_EARTH_KM3_S2 = 398600.4418;
+const R_EQ_EARTH_KM = 6378.137;
+const R_MEAN_EARTH_KM = 6371.0;
+const J2_EARTH = 1.08262668e-3;
+
+interface TrackedStationMeta {
+  noradId: number;
+  displayName: string;
+  color: string;
+  fallbackMeanMotion: number;
+  fallbackEcc: number;
+  fallbackIncDeg: number;
+  fallbackRaanDeg: number;
+  fallbackArgpDeg: number;
+  fallbackMeanAnomDeg: number;
+}
+
+const TRACKED_STATIONS: TrackedStationMeta[] = [
+  {
+    noradId: 25544,
+    displayName: 'ISS 国际空间站',
+    color: '#5ce1ff',
+    fallbackMeanMotion: 15.4965,
+    fallbackEcc: 0.00074,
+    fallbackIncDeg: 51.631,
+    fallbackRaanDeg: 200.59,
+    fallbackArgpDeg: 78.49,
+    fallbackMeanAnomDeg: 45.0,
+  },
+  {
+    noradId: 48274,
+    displayName: '中国空间站·天宫',
+    color: '#ffc86b',
+    fallbackMeanMotion: 15.5984,
+    fallbackEcc: 0.00095,
+    fallbackIncDeg: 41.471,
+    fallbackRaanDeg: 36.68,
+    fallbackArgpDeg: 318.74,
+    fallbackMeanAnomDeg: 185.0,
+  },
+  {
+    noradId: 20580,
+    displayName: '哈勃太空望远镜 (HST)',
+    color: '#c4a6ff',
+    fallbackMeanMotion: 15.3245,
+    fallbackEcc: 0.00022,
+    fallbackIncDeg: 28.475,
+    fallbackRaanDeg: 29.14,
+    fallbackArgpDeg: 176.9,
+    fallbackMeanAnomDeg: 290.0,
+  },
+];
+
+/**
+ * Propagate NORAD OMM mean orbital elements (Kepler + first-order J2 secular precession + IAU GMST)
+ * to instantaneous geodetic sub-satellite coordinates, altitude (km), and orbital speed (km/s).
+ */
+export function propagateOmmToGeodetic(
+  omm: LiveEarthSatelliteOmm,
+  dateMs: number
+): { lat: number; lon: number; altKm: number; speedKms: number } {
+  const epochMs = parseUtcTimestampMs(omm.epochIso) ?? dateMs;
+  const dtSec = (dateMs - epochMs) / 1000;
+
+  const n0 = (omm.meanMotionRevPerDay * 2 * Math.PI) / 86400;
+  const a = Math.cbrt(GM_EARTH_KM3_S2 / (n0 * n0));
+  const e = Math.min(0.25, Math.max(0, omm.eccentricity));
+  const inc = omm.inclinationDeg * DEG2RAD;
+  const p = a * (1 - e * e);
+
+  const cosI = Math.cos(inc);
+  const sinI = Math.sin(inc);
+  const j2Factor = J2_EARTH * Math.pow(R_EQ_EARTH_KM / p, 2) * n0;
+  const raanDot = -1.5 * j2Factor * cosI;
+  const argpDot = 0.75 * j2Factor * (5 * cosI * cosI - 1);
+
+  const raan = omm.raanDeg * DEG2RAD + raanDot * dtSec;
+  const argp = omm.argPericenterDeg * DEG2RAD + argpDot * dtSec;
+  const mRaw = (omm.meanAnomalyDeg * DEG2RAD + n0 * dtSec) % (2 * Math.PI);
+  const M = mRaw < 0 ? mRaw + 2 * Math.PI : mRaw;
+
+  let E = M + e * Math.sin(M);
+  for (let i = 0; i < 4; i++) {
+    const f = E - e * Math.sin(E) - M;
+    const fp = 1 - e * Math.cos(E);
+    E -= f / Math.max(1e-6, fp);
+  }
+
+  const sinE = Math.sin(E);
+  const cosE = Math.cos(E);
+  const nu = Math.atan2(Math.sqrt(Math.max(0, 1 - e * e)) * sinE, cosE - e);
+  const uArg = argp + nu;
+  const rKm = a * (1 - e * cosE);
+  const altKm = Math.max(120, rKm - R_MEAN_EARTH_KM);
+  const speedKms = Math.sqrt(GM_EARTH_KM3_S2 * (2 / rKm - 1 / a));
+
+  const cosO = Math.cos(raan);
+  const sinO = Math.sin(raan);
+  const cosU = Math.cos(uArg);
+  const sinU = Math.sin(uArg);
+
+  const xEci = rKm * (cosO * cosU - sinO * sinU * cosI);
+  const yEci = rKm * (sinO * cosU + cosO * sinU * cosI);
+  const zEci = rKm * (sinU * sinI);
+
+  const jd = dateMs / 86_400_000 + 2440587.5;
+  const d = jd - 2451545.0;
+  const gmstDeg = (((280.46061837 + 360.98564736629 * d) % 360) + 360) % 360;
+  const gmst = gmstDeg * DEG2RAD;
+  const cosG = Math.cos(gmst);
+  const sinG = Math.sin(gmst);
+
+  const xEcef = xEci * cosG + yEci * sinG;
+  const yEcef = -xEci * sinG + yEci * cosG;
+  const zEcef = zEci;
+
+  const lat = Math.asin(Math.max(-1, Math.min(1, zEcef / rKm))) * RAD2DEG;
+  const lon = Math.atan2(yEcef, xEcef) * RAD2DEG;
+  return { lat, lon, altKm, speedKms };
+}
+
+/**
+ * Compute visual orbital sphere radius from km altitude cleanly above clouds (~1.015) and radar.
+ */
+export function orbitalAltitudeToSceneRadius(altKm: number): number {
+  return 1.072 + Math.max(0, Math.min(0.06, ((altKm - 350) / 6371) * 0.9));
+}
+
+/**
+ * Sample Earth-fixed (ECEF) 3D track points spanning [-15 min .. +80 min] around dateMs.
+ */
+export function sampleSatelliteOrbitTrack(
+  omm: LiveEarthSatelliteOmm,
+  dateMs: number,
+  steps = 96
+): Array<{ pos: THREE.Vector3; lat: number; lon: number; altKm: number; tNorm: number }> {
+  const startOffsetMs = -15 * 60_000;
+  const spanMs = 95 * 60_000;
+  const pts: Array<{ pos: THREE.Vector3; lat: number; lon: number; altKm: number; tNorm: number }> = [];
+  for (let i = 0; i <= steps; i++) {
+    const tNorm = i / steps;
+    const tMs = dateMs + startOffsetMs + spanMs * tNorm;
+    const state = propagateOmmToGeodetic(omm, tMs);
+    const radius = orbitalAltitudeToSceneRadius(state.altKm);
+    const pos = latLonToLocalUnit(state.lat, state.lon, new THREE.Vector3()).multiplyScalar(radius);
+    pts.push({ pos, lat: state.lat, lon: state.lon, altKm: state.altKm, tNorm });
+  }
+  return pts;
+}
+
+type CelesTrakGpRecord = {
+  NORAD_CAT_ID?: number;
+  OBJECT_NAME?: string;
+  EPOCH?: string;
+  MEAN_MOTION?: number;
+  ECCENTRICITY?: number;
+  INCLINATION?: number;
+  RA_OF_ASC_NODE?: number;
+  ARG_OF_PERICENTER?: number;
+  MEAN_ANOMALY?: number;
+};
+
+function parseCelesTrakRecord(
+  rec: CelesTrakGpRecord,
+  meta: TrackedStationMeta
+): LiveEarthSatelliteOmm {
+  return {
+    noradId: meta.noradId,
+    name: String(rec.OBJECT_NAME ?? meta.displayName),
+    displayName: meta.displayName,
+    color: meta.color,
+    epochIso: String(rec.EPOCH ?? new Date().toISOString()),
+    meanMotionRevPerDay: Number(rec.MEAN_MOTION ?? meta.fallbackMeanMotion),
+    eccentricity: Number(rec.ECCENTRICITY ?? meta.fallbackEcc),
+    inclinationDeg: Number(rec.INCLINATION ?? meta.fallbackIncDeg),
+    raanDeg: Number(rec.RA_OF_ASC_NODE ?? meta.fallbackRaanDeg),
+    argPericenterDeg: Number(rec.ARG_OF_PERICENTER ?? meta.fallbackArgpDeg),
+    meanAnomalyDeg: Number(rec.MEAN_ANOMALY ?? meta.fallbackMeanAnomDeg),
+    isFallback: false,
+  };
+}
+
+function buildFallbackStationOmm(meta: TrackedStationMeta): LiveEarthSatelliteOmm {
+  return {
+    noradId: meta.noradId,
+    name: meta.displayName,
+    displayName: meta.displayName,
+    color: meta.color,
+    epochIso: new Date().toISOString(),
+    meanMotionRevPerDay: meta.fallbackMeanMotion,
+    eccentricity: meta.fallbackEcc,
+    inclinationDeg: meta.fallbackIncDeg,
+    raanDeg: meta.fallbackRaanDeg,
+    argPericenterDeg: meta.fallbackArgpDeg,
+    meanAnomalyDeg: meta.fallbackMeanAnomDeg,
+    isFallback: true,
+  };
+}
+
+let satCache: {
+  fetchedAt: number;
+  items: LiveEarthSatelliteOmm[];
+  updatedAt: string | null;
+  isFallback: boolean;
+} | null = null;
+
+/**
+ * Fetch live CelesTrak NORAD OMM orbital elements for ISS (25544), CSS Tiangong (48274), and HST (20580).
+ * Cached 15 minutes with automatic fallback nominal elements if offline.
+ */
+export async function fetchLiveSatellites(forceRefresh = false): Promise<{
+  items: LiveEarthSatelliteOmm[];
+  updatedAt: string | null;
+  isFallback: boolean;
+}> {
+  if (!forceRefresh && satCache && Date.now() - satCache.fetchedAt < 15 * 60_000) {
+    return {
+      items: satCache.items,
+      updatedAt: satCache.updatedAt,
+      isFallback: satCache.isFallback,
+    };
+  }
+
+  const [stationsText, hstText] = await Promise.all([
+    fetchTextWithTimeout('https://celestrak.org/NORAD/elements/gp.php?GROUP=stations&FORMAT=json', 10000),
+    fetchTextWithTimeout('https://celestrak.org/NORAD/elements/gp.php?CATNR=20580&FORMAT=json', 10000),
+  ]);
+
+  const byId = new Map<number, CelesTrakGpRecord>();
+  const absorbPayload = (rawText: string | null) => {
+    if (!rawText) return;
+    try {
+      const parsed = JSON.parse(rawText);
+      if (Array.isArray(parsed)) {
+        for (const rec of parsed as CelesTrakGpRecord[]) {
+          const id = Number(rec?.NORAD_CAT_ID);
+          if (Number.isFinite(id) && !byId.has(id)) {
+            byId.set(id, rec);
+          }
+        }
+      }
+    } catch {
+      // Ignore invalid GP JSON
+    }
+  };
+  absorbPayload(stationsText);
+  absorbPayload(hstText);
+
+  let liveHits = 0;
+  let newestEpochIso: string | null = null;
+  let newestMs = -Infinity;
+  const items: LiveEarthSatelliteOmm[] = TRACKED_STATIONS.map((meta) => {
+    const rec = byId.get(meta.noradId);
+    if (rec && Number.isFinite(Number(rec.MEAN_MOTION))) {
+      liveHits++;
+      const omm = parseCelesTrakRecord(rec, meta);
+      const epMs = parseUtcTimestampMs(omm.epochIso);
+      if (epMs !== null && epMs > newestMs) {
+        newestMs = epMs;
+        newestEpochIso = omm.epochIso;
+      }
+      return omm;
+    }
+    return buildFallbackStationOmm(meta);
+  });
+
+  const isFallback = liveHits === 0;
+  const updatedAt = newestEpochIso;
+  satCache = { fetchedAt: Date.now(), items, updatedAt, isFallback };
+  return { items, updatedAt, isFallback };
+}
+
+let quakeCache: {
+  fetchedAt: number;
+  items: LiveEarthQuake[];
+  latestAt: string | null;
+} | null = null;
+
+/**
+ * Fetch USGS real-time global M2.5+ past-24h earthquakes (CORS *), returning up to 36 events.
+ */
+export async function fetchLiveEarthquakes(forceRefresh = false): Promise<{
+  items: LiveEarthQuake[];
+  latestAt: string | null;
+}> {
+  if (!forceRefresh && quakeCache && Date.now() - quakeCache.fetchedAt < 5 * 60_000) {
+    return { items: quakeCache.items, latestAt: quakeCache.latestAt };
+  }
+
+  const text = await fetchTextWithTimeout(
+    'https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_day.geojson',
+    10000
+  );
+  if (!text) {
+    return quakeCache
+      ? { items: quakeCache.items, latestAt: quakeCache.latestAt }
+      : { items: [], latestAt: null };
+  }
+
+  try {
+    const json = JSON.parse(text) as {
+      features?: Array<{
+        id?: string;
+        properties?: { mag?: number | null; place?: string | null; time?: number | null };
+        geometry?: { coordinates?: [number, number, number?] };
+      }>;
+    };
+
+    const list: LiveEarthQuake[] = [];
+    for (const f of json.features ?? []) {
+      const coords = f.geometry?.coordinates;
+      const mag = Number(f.properties?.mag ?? NaN);
+      const timeMs = Number(f.properties?.time ?? NaN);
+      if (!coords || coords.length < 2 || !Number.isFinite(mag) || !Number.isFinite(timeMs)) {
+        continue;
+      }
+      const lon = Number(coords[0]);
+      const lat = Number(coords[1]);
+      const depthKm = Math.max(0, Number(coords[2] ?? 10));
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+      list.push({
+        id: String(f.id ?? `quake-${lat.toFixed(2)}-${lon.toFixed(2)}`),
+        mag,
+        place: String(f.properties?.place ?? '未知震区'),
+        timeIso: new Date(timeMs).toISOString(),
+        lat,
+        lon,
+        depthKm,
+      });
+    }
+
+    // Prioritize strongest quakes first while preserving recency tie-breaks
+    list.sort((a, b) => b.mag - a.mag || Date.parse(b.timeIso) - Date.parse(a.timeIso));
+    const trimmed = list.slice(0, 36);
+    let latestMs = -Infinity;
+    let latestAt: string | null = null;
+    for (const q of trimmed) {
+      const ms = Date.parse(q.timeIso);
+      if (Number.isFinite(ms) && ms > latestMs) {
+        latestMs = ms;
+        latestAt = q.timeIso;
+      }
+    }
+    quakeCache = { fetchedAt: Date.now(), items: trimmed, latestAt };
+    return { items: trimmed, latestAt };
+  } catch {
+    return quakeCache
+      ? { items: quakeCache.items, latestAt: quakeCache.latestAt }
+      : { items: [], latestAt: null };
   }
 }

@@ -36,7 +36,7 @@ export type WormholeDestinationId =
 
 export type LaunchMode = 'orbit' | 'slingshot' | 'stationary';
 
-export type CameraMode = 'orbit' | 'surface' | 'cinematic' | 'flight' | 'director';
+export type CameraMode = 'orbit' | 'surface' | 'cinematic' | 'flight' | 'director' | 'cupola';
 
 export interface CelestialBody {
   id: string;
@@ -474,14 +474,55 @@ export interface LiveEarthEvent {
   description?: string;
 }
 
+export interface LiveEarthSatelliteOmm {
+  noradId: number;
+  name: string;
+  displayName: string;
+  color: string;
+  epochIso: string;
+  meanMotionRevPerDay: number;
+  eccentricity: number;
+  inclinationDeg: number;
+  raanDeg: number;
+  argPericenterDeg: number;
+  meanAnomalyDeg: number;
+  isFallback?: boolean;
+}
+
+export interface LiveEarthQuake {
+  id: string;
+  mag: number;
+  place: string;
+  timeIso: string;
+  lat: number;
+  lon: number;
+  depthKm: number;
+}
+
+export interface CupolaTelemetry {
+  noradId: number;
+  name: string;
+  lat: number;
+  lon: number;
+  altKm: number;
+  speedKms: number;
+  sunlit: boolean;
+}
+
 export interface LiveEarthScreenMarker {
   id: string;
+  kind: 'event' | 'quake' | 'satellite';
   title: string;
-  category: LiveEarthEventCategory;
+  category?: LiveEarthEventCategory;
   lat: number;
   lon: number;
   x: number;
   y: number;
+  noradId?: number;
+  mag?: number;
+  depthKm?: number;
+  timeIso?: string;
+  altKm?: number;
 }
 
 export interface EarthWeatherProbe {
@@ -506,6 +547,12 @@ export interface EarthWeatherProbe {
   observedTime?: string;
   eventTitle?: string;
   eventCategory?: LiveEarthEventCategory;
+  quakeMeta?: {
+    mag: number;
+    depthKm: number;
+    place: string;
+    timeIso: string;
+  };
 }
 
 export type LiveEarthCloudSource = 'ecmwf' | 'geo_sat' | 'geo_sat_ir';
@@ -514,14 +561,21 @@ export interface LiveEarthTelemetry {
   loading: boolean;
   lastUpdatedIso: string | null;
   cloudsStatus: 'idle' | 'live' | 'offline';
+  windStatus: 'idle' | 'live' | 'offline';
   geoSatStatus: 'idle' | 'live' | 'offline';
   precipStatus: 'idle' | 'live' | 'offline';
   spaceWeatherStatus: 'idle' | 'live' | 'offline';
   eventsStatus: 'idle' | 'live' | 'offline';
+  satellitesStatus: 'idle' | 'live' | 'fallback' | 'offline';
+  quakesStatus: 'idle' | 'live' | 'offline';
   ecmwfObservedAt: string | null;
   geoSatObservedAt: string | null;
   precipObservedAt: string | null;
   eventsLatestAt: string | null;
+  satellitesUpdatedAt: string | null;
+  satelliteCount: number;
+  quakesLatestAt: string | null;
+  quakeCount: number;
   kpIndex: number | null;
   kpObservedAt: string | null;
   ovationTime: string | null;
@@ -534,6 +588,9 @@ export interface LiveEarthVisualConfig {
   active: boolean;
   utcSync: boolean;
   cloudSource: LiveEarthCloudSource;
+  showWindStreams: boolean;
+  showSatellites: boolean;
+  showQuakes: boolean;
   showPrecipRadar: boolean;
   showEvents: boolean;
   lightningEnabled: boolean;

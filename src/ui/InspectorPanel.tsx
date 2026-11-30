@@ -1,18 +1,22 @@
 import { useEffect, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   CloudRain,
   Compass,
+  Eye,
   Focus,
   Globe,
   Leaf,
   Lock,
   Navigation,
+  Orbit,
   RefreshCw,
   Rocket,
   Sparkles,
   Trash2,
   Unlock,
+  Wind,
   X,
   Zap,
 } from 'lucide-react';
@@ -91,10 +95,14 @@ export function InspectorPanel() {
   const liveEarthConfig = useCosmosStore((s) => s.liveEarthConfig);
   const liveEarthTelemetry = useCosmosStore((s) => s.liveEarthTelemetry);
   const liveEarthEvents = useCosmosStore((s) => s.liveEarthEvents);
+  const liveEarthSatellites = useCosmosStore((s) => s.liveEarthSatellites);
+  const liveEarthQuakes = useCosmosStore((s) => s.liveEarthQuakes);
   const setLiveEarthActive = useCosmosStore((s) => s.setLiveEarthActive);
   const updateLiveEarthConfig = useCosmosStore((s) => s.updateLiveEarthConfig);
   const refreshLiveEarthData = useCosmosStore((s) => s.refreshLiveEarthData);
   const focusAndProbeEarthLocation = useCosmosStore((s) => s.focusAndProbeEarthLocation);
+  const enterStationCupola = useCosmosStore((s) => s.enterStationCupola);
+  const focusEarthSatellite = useCosmosStore((s) => s.focusEarthSatellite);
 
   const body = selectedBodyId ? bodies.find((b) => b.id === selectedBodyId) ?? null : null;
 
@@ -926,6 +934,78 @@ export function InspectorPanel() {
                                   : '同步中…'}
                             </span>
                           </div>
+
+                          <div
+                            className="live-source-row"
+                            title="Open-Meteo ECMWF 全球 10 米风矢量网格平流流线"
+                          >
+                            <span className="live-source-name">🌬️ 风场 · Open-Meteo 10m</span>
+                            <span
+                              className={`live-source-time mono ${
+                                liveEarthTelemetry.windStatus === 'live' ? 'is-live' : ''
+                              }`}
+                            >
+                              {liveEarthTelemetry.windStatus === 'live'
+                                ? formatTimestampAndAge(
+                                    liveEarthTelemetry.ecmwfObservedAt,
+                                    '风场已同步'
+                                  )
+                                : liveEarthTelemetry.windStatus === 'offline'
+                                  ? '离线'
+                                  : '同步中…'}
+                            </span>
+                          </div>
+
+                          <div
+                            className="live-source-row"
+                            title="CelesTrak NORAD OMM 在轨空间站与望远镜星历外推"
+                          >
+                            <span className="live-source-name">
+                              🛰️ 轨控 · CelesTrak ({liveEarthTelemetry.satelliteCount}星)
+                            </span>
+                            <span
+                              className={`live-source-time mono ${
+                                liveEarthTelemetry.satellitesStatus === 'live' ||
+                                liveEarthTelemetry.satellitesStatus === 'fallback'
+                                  ? 'is-live'
+                                  : ''
+                              }`}
+                            >
+                              {liveEarthTelemetry.satellitesStatus === 'live'
+                                ? formatTimestampAndAge(
+                                    liveEarthTelemetry.satellitesUpdatedAt,
+                                    '实时星历'
+                                  )
+                                : liveEarthTelemetry.satellitesStatus === 'fallback'
+                                  ? '内置星历'
+                                  : liveEarthTelemetry.satellitesStatus === 'offline'
+                                    ? '离线'
+                                    : '同步中…'}
+                            </span>
+                          </div>
+
+                          <div
+                            className="live-source-row"
+                            title="USGS 最近 24 小时全球 M2.5+ 地震实时震源信息"
+                          >
+                            <span className="live-source-name">
+                              🌊 地震 · USGS M2.5+ ({liveEarthTelemetry.quakeCount}次)
+                            </span>
+                            <span
+                              className={`live-source-time mono ${
+                                liveEarthTelemetry.quakesStatus === 'live' ? 'is-live' : ''
+                              }`}
+                            >
+                              {liveEarthTelemetry.quakesStatus === 'live'
+                                ? formatTimestampAndAge(
+                                    liveEarthTelemetry.quakesLatestAt,
+                                    '24h 实时'
+                                  )
+                                : liveEarthTelemetry.quakesStatus === 'offline'
+                                  ? '离线'
+                                  : '同步中…'}
+                            </span>
+                          </div>
                         </div>
 
                         <div className="live-earth-toggles">
@@ -975,10 +1055,87 @@ export function InspectorPanel() {
                             <Zap size={12} />
                             夜侧雷暴闪电
                           </button>
+                          <button
+                            className={`hud-btn ${liveEarthConfig.showWindStreams ? 'active' : ''}`}
+                            style={{ fontSize: 11, justifyContent: 'center', height: 27 }}
+                            onClick={() =>
+                              updateLiveEarthConfig({
+                                showWindStreams: !liveEarthConfig.showWindStreams,
+                              })
+                            }
+                            title="按 ECMWF 实况风矢量平流绘制全球高空/近地面风场流线"
+                          >
+                            <Wind size={12} />
+                            全球风场流线
+                          </button>
+                          <button
+                            className={`hud-btn ${liveEarthConfig.showSatellites ? 'active' : ''}`}
+                            style={{ fontSize: 11, justifyContent: 'center', height: 27 }}
+                            onClick={() =>
+                              updateLiveEarthConfig({
+                                showSatellites: !liveEarthConfig.showSatellites,
+                              })
+                            }
+                            title="显示 ISS、中国天宫空间站与哈勃望远镜实时在轨 3D 轨迹"
+                          >
+                            <Orbit size={12} />
+                            空间站轨迹
+                          </button>
+                          <button
+                            className={`hud-btn ${liveEarthConfig.showQuakes ? 'active' : ''}`}
+                            style={{ fontSize: 11, justifyContent: 'center', height: 27 }}
+                            onClick={() =>
+                              updateLiveEarthConfig({ showQuakes: !liveEarthConfig.showQuakes })
+                            }
+                            title="在 3D 地球表面渲染 USGS 24 小时内 M2.5+ 地震 P/S 波扩散脉冲"
+                          >
+                            <Activity size={12} />
+                            实时地震波
+                          </button>
                         </div>
 
+                        {liveEarthSatellites.length > 0 && (
+                          <>
+                            <div className="section-title" style={{ marginTop: 8, marginBottom: 4 }}>
+                              近地空间站过境（ISS / 天宫 / 哈勃）
+                            </div>
+                            <div className="live-station-list">
+                              {liveEarthSatellites.map((sat) => (
+                                <div key={sat.noradId} className="live-station-row">
+                                  <span
+                                    className="live-station-name"
+                                    title={`${sat.name} (NORAD ${sat.noradId})`}
+                                  >
+                                    <span
+                                      className="live-station-dot"
+                                      style={{ backgroundColor: sat.color }}
+                                    />
+                                    {sat.displayName}
+                                  </span>
+                                  <div className="live-station-actions">
+                                    <button
+                                      className="hud-btn live-station-btn"
+                                      onClick={() => focusEarthSatellite(sat.noradId)}
+                                      title={`将轨道视角对准 ${sat.displayName}`}
+                                    >
+                                      <Focus size={11} /> 聚焦
+                                    </button>
+                                    <button
+                                      className="hud-btn live-station-btn"
+                                      onClick={() => enterStationCupola(sat.noradId)}
+                                      title={`进入 ${sat.displayName} 穹顶舷窗第一人称视角`}
+                                    >
+                                      <Eye size={11} /> 舷窗视角
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </>
+                        )}
+
                         <div className="section-title" style={{ marginTop: 8, marginBottom: 4 }}>
-                          城市与事件快查
+                          城市、灾情与强震快查
                         </div>
                         <div className="live-city-row">
                           {LIVE_EARTH_QUICK_CITIES.map((city) => (
@@ -1023,8 +1180,36 @@ export function InspectorPanel() {
                           </div>
                         )}
 
+                        {liveEarthQuakes.length > 0 && (
+                          <div className="live-event-list" style={{ marginTop: 4 }}>
+                            {[...liveEarthQuakes]
+                              .sort((a, b) => b.mag - a.mag)
+                              .slice(0, 3)
+                              .map((q) => (
+                                <button
+                                  key={q.id}
+                                  className="hud-btn live-event-jump"
+                                  onClick={() =>
+                                    focusAndProbeEarthLocation(q.lat, q.lon, q.place, undefined, {
+                                      mag: q.mag,
+                                      depthKm: q.depthKm,
+                                      place: q.place,
+                                      timeIso: q.timeIso,
+                                    })
+                                  }
+                                  title={`震源深度 ${q.depthKm.toFixed(1)} km — 点击定位震中并查看实时气象`}
+                                >
+                                  <span>🌊</span>
+                                  <span className="live-event-jump-name">
+                                    M{q.mag.toFixed(1)} · {q.place}
+                                  </span>
+                                </button>
+                              ))}
+                          </div>
+                        )}
+
                         <div className="live-earth-tip">
-                          提示：可直接点击 3D 地球表面任意位置查询当地实时天气
+                          提示：可直接点击 3D 地球表面查询天气，或点击空间站「舷窗视角」从在轨舱窗俯瞰地球
                         </div>
                       </>
                     )}

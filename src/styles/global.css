@@ -1422,3 +1422,239 @@ input[type='range'].cosmos-slider::-webkit-slider-thumb {
   font-size: 10px;
   color: rgba(180, 206, 244, 0.76);
 }
+
+.earth-event-pin.cat-satellite {
+  border-color: rgba(102, 232, 255, 0.72);
+  background: rgba(8, 22, 42, 0.88);
+}
+
+.earth-event-pin.cat-quake {
+  border-color: rgba(255, 114, 76, 0.72);
+  background: rgba(34, 14, 18, 0.86);
+}
+
+.live-station-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+
+.live-station-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 7px;
+  background: rgba(12, 22, 42, 0.66);
+  border: 1px solid rgba(130, 175, 255, 0.16);
+}
+
+.live-station-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #e9f3ff;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.live-station-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  box-shadow: 0 0 8px currentColor;
+}
+
+.live-station-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.live-station-btn {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 10.5px;
+  gap: 3px;
+}
+
+.probe-quake-tag {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: rgba(255, 96, 64, 0.16);
+  border: 1px solid rgba(255, 116, 82, 0.42);
+  color: #ffc2b0;
+  font-size: 11px;
+  margin-bottom: 7px;
+}
+
+.cupola-hud-frame {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 10;
+  background: radial-gradient(
+    circle at 50% 50%,
+    rgba(0, 0, 0, 0) 64%,
+    rgba(4, 9, 18, 0.42) 86%,
+    rgba(2, 5, 12, 0.84) 100%
+  );
+}
+
+.cupola-corner {
+  position: absolute;
+  width: 34px;
+  height: 34px;
+  border-color: rgba(102, 232, 255, 0.42);
+  border-style: solid;
+}
+
+.cupola-corner.tl {
+  top: 18px;
+  left: 18px;
+  border-width: 2px 0 0 2px;
+  border-top-left-radius: 6px;
+}
+
+.cupola-corner.tr {
+  top: 18px;
+  right: 18px;
+  border-width: 2px 2px 0 0;
+  border-top-right-radius: 6px;
+}
+
+.cupola-corner.bl {
+  bottom: 18px;
+  left: 18px;
+  border-width: 0 0 2px 2px;
+  border-bottom-left-radius: 6px;
+}
+
+.cupola-corner.br {
+  bottom: 18px;
+  right: 18px;
+  border-width: 0 2px 2px 0;
+  border-bottom-right-radius: 6px;
+}
+
+.cupola-telemetry-bar {
+  position: fixed;
+  top: 66px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 26;
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 14px;
+  border: 1px solid rgba(102, 232, 255, 0.42);
+  min-width: 440px;
+  max-width: min(92vw, 760px);
+}
+
+@media (max-width: 1640px) {
+  .cupola-telemetry-bar {
+    top: 122px;
+  }
+}
+
+.cupola-telemetry-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.cupola-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(92, 225, 255, 0.16);
+  border: 1px solid rgba(92, 225, 255, 0.4);
+  color: #84edff;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.cupola-station-title {
+  color: #f0f7ff;
+  font-size: 13px;
+}
+
+.cupola-metrics {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: rgba(206, 228, 255, 0.9);
+}
+
+.cupola-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+}
+
+.cupola-status-pill.is-sunlit {
+  background: rgba(255, 198, 72, 0.18);
+  border: 1px solid rgba(255, 210, 96, 0.45);
+  color: #ffe08a;
+}
+
+.cupola-status-pill.is-shadow {
+  background: rgba(114, 152, 255, 0.18);
+  border: 1px solid rgba(136, 174, 255, 0.42);
+  color: #c2d7ff;
+}
+
+.cupola-controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 5px;
+  border-top: 1px solid rgba(130, 175, 255, 0.16);
+}
+
+.cupola-switch-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.cupola-switch-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+.cupola-hint {
+  font-size: 10.5px;
+  color: rgba(168, 204, 248, 0.78);
+}
+
+.cupola-exit-btn {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11px;
+}
