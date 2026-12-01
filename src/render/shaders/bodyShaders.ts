@@ -549,7 +549,7 @@ void shiftEarthSphereAndUv(
   outP = normalize(p3 + eLocal * dEastRad + nLocal * dNorthRad);
   float cosLatSafe = max(0.28, length(p3.xz));
   outUv = vec2(
-    fract(uv.x + dEastRad / (6.2831853 * cosLatSafe)),
+    uv.x + dEastRad / (6.2831853 * cosLatSafe),
     clamp(uv.y + dNorthRad / 3.14159265, 0.004, 0.996)
   );
 }
@@ -606,7 +606,7 @@ void evalLiveCloudDecks(
   if (effCover < 0.015) return;
 
   vec2 wispUv = vec2(
-    fract(uv.x + warp.x * mix(0.018, 0.005, diskMask) - uTime * 0.00032),
+    uv.x + warp.x * mix(0.018, 0.005, diskMask) - uTime * 0.00032,
     clamp(uv.y + warp.y * mix(0.012, 0.003, diskMask), 0.005, 0.995)
   );
   float nasaWisp = texture2D(uCloudMap, wispUv).r;
@@ -686,7 +686,7 @@ float evalLiveCloudDensityFast(
     float n1 = 0.5 + 0.5 * snoise(pWarped * 4.6);
     float n2 = 0.5 + 0.5 * snoise(pWarped * 13.5 + warp * 0.35);
     vec2 wispUv = vec2(
-      fract(uv.x + warp.x * 0.018 - uTime * 0.00032),
+      uv.x + warp.x * 0.018 - uTime * 0.00032,
       clamp(uv.y + warp.y * 0.012, 0.005, 0.995)
     );
     float nasaWisp = texture2D(uCloudMap, wispUv).r;

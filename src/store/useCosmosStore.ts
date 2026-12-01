@@ -24,7 +24,7 @@ import {
 import { GraphicsQuality, SceneManager } from '../render/SceneManager';
 import { isMp4RecordingSupported } from '../render/VideoRecorder';
 import {
-  buildGeoSatTexturesFromImage,
+  buildGeoSatTexturesFromBundle,
   computeSubsolarPoint,
   DEFAULT_LIVE_EARTH_CONFIG,
   DEFAULT_LIVE_EARTH_TELEMETRY,
@@ -32,8 +32,7 @@ import {
   fetchLiveCloudTexture,
   fetchLiveEarthEvents,
   fetchLiveEarthquakes,
-  fetchLiveGeoSatImage,
-  fetchLiveGeoSatVisibleImage,
+  fetchLiveGeoSatBundle,
   fetchLivePrecipTexture,
   fetchLiveSatellites,
   fetchLiveSpaceWeather,
@@ -235,7 +234,7 @@ interface CosmosState {
   // Live Earth Weather & Space Weather Actions
   setLiveEarthActive: (active: boolean) => void;
   updateLiveEarthConfig: (patch: Partial<LiveEarthVisualConfig>) => void;
-  refreshLiveEarthData: (force?: boolean) => Promise<void>;
+  refreshLiveEarthData: (force?: boolean, silent?: boolean) => Promise<void>;
   probeEarthWeather: (
     lat: number,
     lon: number,
@@ -328,6 +327,17 @@ interface CosmosState {
 let toastTimer: number | null = null;
 let liveEarthRefreshSeq = 0;
 let liveEarthProbeSeq = 0;
+let liveEarthAutoRefreshTimer: number | null = null;
+
+function syncLiveEarthAutoRefreshTimer(active: boolean, onTick: () => void) {
+  if (liveEarthAutoRefreshTimer !== null) {
+    window.clearInterval(liveEarthAutoRefreshTimer);
+    liveEarthAutoRefreshTimer = null;
+  }
+  if (active) {
+    liveEarthAutoRefreshTimer = window.setInterval(onTick, 15 * 60_000);
+  }
+}
 
 function applyMassUpdate(
   body: NonNullable<ReturnType<SimulationEngine['getBody']>>,
@@ -520,6 +530,11 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
       selectedBodyId: sceneManager.selectedBodyId,
       focusBodyId: sceneManager.focusBodyId,
       bodies: engine.getBodySnapshots(),
+    });
+    syncLiveEarthAutoRefreshTimer(isLiveEarthPreset, () => {
+      if (get().liveEarthConfig.active) {
+        void get().refreshLiveEarthData(false, true);
+      }
     });
     if (isLiveEarthPreset) {
       void get().refreshLiveEarthData(false);
@@ -762,6 +777,7 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
     if (!active) {
       liveEarthRefreshSeq++;
       liveEarthProbeSeq++;
+      syncLiveEarthAutoRefreshTimer(false, () => {});
       sceneManager?.setEarthProbeCoords(null);
       set({
         liveEarthConfig: nextConfig,
@@ -779,6 +795,11 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
     }
 
     set({ liveEarthConfig: nextConfig });
+    syncLiveEarthAutoRefreshTimer(true, () => {
+      if (get().liveEarthConfig.active) {
+        void get().refreshLiveEarthData(false, true);
+      }
+    });
     void get().refreshLiveEarthData(false);
   },
 
@@ -802,24 +823,23 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
     }
   },
 
-  refreshLiveEarthData: async (force = false) => {
+  refreshLiveEarthData: async (force = false, silent = false) => {
     const reqId = ++liveEarthRefreshSeq;
     const sub = computeSubsolarPoint(new Date());
     set({
       liveEarthTelemetry: {
         ...get().liveEarthTelemetry,
-        loading: true,
+        loading: silent ? get().liveEarthTelemetry.loading : true,
         subsolarLat: sub.latDeg,
         subsolarLon: sub.lonDeg,
       },
     });
 
-    const [cloudRes, precipRes, geoImgRes, geoVisRes, gibsCapRes, swRes, eventsRes, satRes, quakeRes] =
+    const [cloudRes, precipRes, geoBundleRes, gibsCapRes, swRes, eventsRes, satRes, quakeRes] =
       await Promise.allSettled([
         fetchLiveCloudTexture(force),
         fetchLivePrecipTexture(force),
-        fetchLiveGeoSatImage(force),
-        fetchLiveGeoSatVisibleImage(force),
+        fetchLiveGeoSatBundle(force),
         fetchGibsLatestTimestamps(force),
         fetchLiveSpaceWeather(),
         fetchLiveEarthEvents(),
@@ -830,14 +850,13 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
     const cloudGrid = cloudRes.status === 'fulfilled' ? cloudRes.value : null;
     const cloudTex = cloudGrid?.tex ?? null;
     const precipTex = precipRes.status === 'fulfilled' ? precipRes.value : null;
-    const geoImg = geoImgRes.status === 'fulfilled' ? geoImgRes.value : null;
-    const geoVisImg = geoVisRes.status === 'fulfilled' ? geoVisRes.value : null;
+    const geoBundle = geoBundleRes.status === 'fulfilled' ? geoBundleRes.value : null;
     const gibsTimes =
       gibsCapRes.status === 'fulfilled'
         ? gibsCapRes.value
         : { geoSatTime: null, precipTime: null };
-    const geoBuilt = geoImg
-      ? buildGeoSatTexturesFromImage(geoImg, cloudGrid?.coverGrid128x64 ?? null, geoVisImg)
+    const geoBuilt = geoBundle
+      ? buildGeoSatTexturesFromBundle(geoBundle, cloudGrid?.coverGrid128x64 ?? null)
       : null;
     const sw =
       swRes.status === 'fulfilled'
@@ -946,10 +965,12 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
     if (quakesStatus === 'live') okParts.push(`${quakeData.items.length} 次地震`);
     if (sw.kpIndex !== null) okParts.push(`Kp ${sw.kpIndex.toFixed(1)}`);
 
-    if (okParts.length > 0) {
-      get().showToast(`🌐 实时地球已同步：${okParts.join(' · ')}`);
-    } else {
-      get().showToast('⚠️ 在线气象源暂时不可达，已自动回退本地高清离线云图');
+    if (!silent) {
+      if (okParts.length > 0) {
+        get().showToast(`🌐 实时地球已同步：${okParts.join(' · ')}`);
+      } else {
+        get().showToast('⚠️ 在线气象源暂时不可达，已自动回退本地高清离线云图');
+      }
     }
   },
 

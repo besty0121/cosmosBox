@@ -250,6 +250,16 @@ function loadCorsImage(url: string, timeoutMs = 10000): Promise<HTMLImageElement
   });
 }
 
+async function loadCorsImageWithRetry(
+  url: string,
+  timeoutMs = 16000
+): Promise<HTMLImageElement | null> {
+  const first = await loadCorsImage(url, timeoutMs);
+  if (first) return first;
+  await new Promise((r) => window.setTimeout(r, 400));
+  return loadCorsImage(url, timeoutMs);
+}
+
 async function fetchTextWithTimeout(url: string, timeoutMs = 10000): Promise<string | null> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
@@ -517,172 +527,80 @@ export async function fetchLiveCloudTexture(forceRefresh = false): Promise<LiveC
   };
 }
 
-interface GeoSatSectorSpec {
-  layer: string;
-  bbox: string;
-  x: number;
-  width: number;
-  blendLeftPx?: number;
+interface GeoSatConfig {
+  id: 'himawari' | 'goes_west' | 'goes_east';
+  satLonDeg: number;
+  irLayer: string;
+  visLayer: string;
+  /** GIBS Visible encoding exponent: Himawari AHI Band 3 = 1.0 (linear); GOES ABI Band 2 = 2.0 (sqrt-encoded -> linear = v * v). */
+  visGamma: number;
+}
+
+export interface GeoSatSatelliteFrame {
+  config: GeoSatConfig;
+  irImg: HTMLImageElement;
+  visImg: HTMLImageElement | null;
+}
+
+export interface GeoSatLayerBundle {
+  satellites: GeoSatSatelliteFrame[];
+}
+
+const GEO_SAT_CONFIGS: readonly GeoSatConfig[] = [
+  {
+    id: 'himawari',
+    satLonDeg: 140.7,
+    irLayer: 'Himawari_AHI_Band13_Clean_Infrared',
+    visLayer: 'Himawari_AHI_Band3_Red_Visible_1km',
+    visGamma: 1.0,
+  },
+  {
+    id: 'goes_west',
+    satLonDeg: -137.0,
+    irLayer: 'GOES-West_ABI_Band13_Clean_Infrared',
+    visLayer: 'GOES-West_ABI_Band2_Red_Visible_1km',
+    visGamma: 2.0,
+  },
+  {
+    id: 'goes_east',
+    satLonDeg: -75.2,
+    irLayer: 'GOES-East_ABI_Band13_Clean_Infrared',
+    visLayer: 'GOES-East_ABI_Band2_Red_Visible_1km',
+    visGamma: 2.0,
+  },
+];
+
+function buildGibsFullGlobeUrl(layer: string, bucketSuffix: string): string {
+  return (
+    'https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?service=WMS&request=GetMap&version=1.3.0' +
+    `&layers=${layer}&styles=&format=image/png&transparent=true` +
+    `&width=2048&height=1024&crs=EPSG:4326&bbox=-90,-180,90,180${bucketSuffix}`
+  );
 }
 
 /**
- * Fetch 4 overlapping nadir-priority geostationary sectors in parallel and smoothly crossfade
- * onto a 2048×1024 equirectangular canvas (-114°..-98°W and +168°..+180°E overlaps, with full
- * natural disk limbs down to +56°E and up to +10°E so no straight cut appears anywhere).
+ * Fetch each geostationary satellite (Himawari-9, GOES-West, GOES-East) as a coherent full-globe
+ * 2048×1024 frame for both Band 13 Clean IR and 1 km Daytime Visible without sub-bbox sector cuts.
  */
-async function fetchCompositeGeoSatCanvas(
-  sectors: GeoSatSectorSpec[],
-  forceRefresh: boolean
-): Promise<HTMLCanvasElement | null> {
-  const bucket = forceRefresh ? `&_t=${Math.floor(Date.now() / (10 * 60_000))}` : '';
-  const imgs = await Promise.all(
-    sectors.map((s) => {
-      const url =
-        'https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?service=WMS&request=GetMap&version=1.3.0' +
-        `&layers=${s.layer}&styles=&format=image/png&transparent=true` +
-        `&width=${s.width}&height=1024&crs=EPSG:4326&bbox=${s.bbox}${bucket}`;
-      return loadCorsImage(url, 15000);
+export async function fetchLiveGeoSatBundle(
+  forceRefresh = false
+): Promise<GeoSatLayerBundle | null> {
+  const bucketSuffix = forceRefresh
+    ? `&_t=${Date.now()}`
+    : `&_t=${Math.floor(Date.now() / (10 * 60_000))}`;
+  const frames = await Promise.all(
+    GEO_SAT_CONFIGS.map(async (config): Promise<GeoSatSatelliteFrame | null> => {
+      const [irImg, visImg] = await Promise.all([
+        loadCorsImageWithRetry(buildGibsFullGlobeUrl(config.irLayer, bucketSuffix), 16000),
+        loadCorsImageWithRetry(buildGibsFullGlobeUrl(config.visLayer, bucketSuffix), 16000),
+      ]);
+      if (!irImg) return null;
+      return { config, irImg, visImg };
     })
   );
-  if (!imgs.some((im) => im !== null)) return null;
 
-  const canvas = document.createElement('canvas');
-  canvas.width = 2048;
-  canvas.height = 1024;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-
-  // Draw base non-overlapping nadir tiles first
-  for (let i = 0; i < sectors.length; i++) {
-    const s = sectors[i];
-    const im = imgs[i];
-    if (im && !s.blendLeftPx) {
-      ctx.drawImage(im, s.x, 0, s.width, 1024);
-    }
-  }
-
-  // Crossfade overlapping sectors across shared longitude bands
-  const needsBlend = sectors.some((s, i) => Boolean(s.blendLeftPx && imgs[i]));
-  if (needsBlend) {
-    let dstImg: ImageData;
-    try {
-      dstImg = ctx.getImageData(0, 0, 2048, 1024);
-    } catch {
-      return canvas;
-    }
-    const dstData = dstImg.data;
-    const scratchCanvas = document.createElement('canvas');
-    scratchCanvas.height = 1024;
-
-    for (let i = 0; i < sectors.length; i++) {
-      const s = sectors[i];
-      const im = imgs[i];
-      const blendW = s.blendLeftPx ?? 0;
-      if (!im || blendW <= 0) continue;
-
-      scratchCanvas.width = s.width;
-      const sCtx = scratchCanvas.getContext('2d');
-      if (!sCtx) continue;
-      sCtx.clearRect(0, 0, s.width, 1024);
-      sCtx.drawImage(im, 0, 0, s.width, 1024);
-      let srcData: Uint8ClampedArray;
-      try {
-        srcData = sCtx.getImageData(0, 0, s.width, 1024).data;
-      } catch {
-        continue;
-      }
-
-      for (let sy = 0; sy < 1024; sy++) {
-        for (let sx = 0; sx < s.width; sx++) {
-          const sp = (sy * s.width + sx) * 4;
-          const srcA = srcData[sp + 3];
-          if (srcA < 8) continue;
-
-          const gx = s.x + sx;
-          if (gx < 0 || gx >= 2048) continue;
-          const dp = (sy * 2048 + gx) * 4;
-          const dstA = dstData[dp + 3];
-          const t = sx < blendW ? smoothstep01(0, blendW, sx) : 1;
-
-          if (t >= 0.999 || dstA < 8) {
-            dstData[dp] = srcData[sp];
-            dstData[dp + 1] = srcData[sp + 1];
-            dstData[dp + 2] = srcData[sp + 2];
-            dstData[dp + 3] = srcA;
-          } else {
-            const invT = 1 - t;
-            dstData[dp] = Math.round(dstData[dp] * invT + srcData[sp] * t);
-            dstData[dp + 1] = Math.round(dstData[dp + 1] * invT + srcData[sp + 1] * t);
-            dstData[dp + 2] = Math.round(dstData[dp + 2] * invT + srcData[sp + 2] * t);
-            dstData[dp + 3] = Math.round(dstA * invT + srcA * t);
-          }
-        }
-      }
-    }
-    ctx.putImageData(dstImg, 0, 0);
-  }
-
-  return canvas;
-}
-
-/**
- * NASA GIBS composite Geostationary Band 13 Clean Infrared (GOES-West + GOES-East + Himawari-9),
- * smoothly crossfaded across -114°..-98°W and +168°..+180°E with full outer limb coverage.
- */
-export async function fetchLiveGeoSatImage(
-  forceRefresh = false
-): Promise<HTMLCanvasElement | null> {
-  return fetchCompositeGeoSatCanvas(
-    [
-      { layer: 'GOES-West_ABI_Band13_Clean_Infrared', bbox: '-90,-180,90,-98', x: 0, width: 466 },
-      { layer: 'Himawari_AHI_Band13_Clean_Infrared', bbox: '-90,56,90,180', x: 1342, width: 706 },
-      {
-        layer: 'GOES-East_ABI_Band13_Clean_Infrared',
-        bbox: '-90,-114,90,10',
-        x: 375,
-        width: 706,
-        blendLeftPx: 91,
-      },
-      {
-        layer: 'GOES-West_ABI_Band13_Clean_Infrared',
-        bbox: '-90,168,90,180',
-        x: 1980,
-        width: 68,
-        blendLeftPx: 68,
-      },
-    ],
-    forceRefresh
-  );
-}
-
-/**
- * NASA GIBS composite Daytime Geostationary 1 km Visible (GOES-West/East Band 2 + Himawari-9 Band 3),
- * smoothly crossfaded across -114°..-98°W and +168°..+180°E with full outer limb coverage.
- */
-export async function fetchLiveGeoSatVisibleImage(
-  forceRefresh = false
-): Promise<HTMLCanvasElement | null> {
-  return fetchCompositeGeoSatCanvas(
-    [
-      { layer: 'GOES-West_ABI_Band2_Red_Visible_1km', bbox: '-90,-180,90,-98', x: 0, width: 466 },
-      { layer: 'Himawari_AHI_Band3_Red_Visible_1km', bbox: '-90,56,90,180', x: 1342, width: 706 },
-      {
-        layer: 'GOES-East_ABI_Band2_Red_Visible_1km',
-        bbox: '-90,-114,90,10',
-        x: 375,
-        width: 706,
-        blendLeftPx: 91,
-      },
-      {
-        layer: 'GOES-West_ABI_Band2_Red_Visible_1km',
-        bbox: '-90,168,90,180',
-        x: 1980,
-        width: 68,
-        blendLeftPx: 68,
-      },
-    ],
-    forceRefresh
-  );
+  const satellites = frames.filter((f): f is GeoSatSatelliteFrame => f !== null);
+  return satellites.length > 0 ? { satellites } : null;
 }
 
 function boxSmoothPeriodicChannel(
@@ -729,55 +647,31 @@ function boxSmoothPeriodicChannel(
 }
 
 /**
- * Derive a feathered GeoSat mask + cloud/convection DataTexture (flipY=true) aligned to the color texture.
- * Fuses 1 km Daytime Visible reflectance (Band 3/Band 2) with 24h Band 13 Clean Infrared by solar zenith,
- * applies a separable r=16 inward disk feather, and suppresses cold high-latitude winter terrain false-positives.
+ * Derive a radiometrically calibrated GeoSat cloud mask + Band 13 color texture (flipY=true)
+ * by blending each geostationary satellite independently according to its spherical view cosine
+ * and inward periodic edge feather (linearizing GOES sqrt(R) vs Himawari linear reflectance).
  */
-export function buildGeoSatTexturesFromImage(
-  img: HTMLImageElement | HTMLCanvasElement,
-  ecmwfBuf128x64: Uint8Array | null,
-  visImg: HTMLImageElement | HTMLCanvasElement | null = null
+export function buildGeoSatTexturesFromBundle(
+  bundle: GeoSatLayerBundle,
+  ecmwfBuf128x64: Uint8Array | null
 ): { maskTex: THREE.DataTexture; colorTex: THREE.Texture } | null {
+  if (bundle.satellites.length === 0) return null;
+
   const w = 2048;
   const h = 1024;
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-
-  ctx.drawImage(img, 0, 0, w, h);
-  let rgba: Uint8ClampedArray;
-  try {
-    rgba = ctx.getImageData(0, 0, w, h).data;
-  } catch {
-    return null;
-  }
-
-  let visRgba: Uint8ClampedArray | null = null;
-  if (visImg) {
-    const visCanvas = document.createElement('canvas');
-    visCanvas.width = w;
-    visCanvas.height = h;
-    const visCtx = visCanvas.getContext('2d');
-    if (visCtx) {
-      visCtx.drawImage(visImg, 0, 0, w, h);
-      try {
-        visRgba = visCtx.getImageData(0, 0, w, h).data;
-      } catch {
-        visRgba = null;
-      }
-    }
-  }
-
   const totalPx = w * h;
-  const isCovered = new Float32Array(totalPx);
-  for (let i = 0; i < totalPx; i++) {
-    isCovered[i] = rgba[i * 4 + 3] >= 8 ? 1 : 0;
-  }
 
-  // O(W*H) separable running-sum box blur (r=28 px at 2K) for smooth inward disk feathering
-  const blur = boxSmoothPeriodicChannel(isCovered, w, h, 28);
+  const scratchCanvas = document.createElement('canvas');
+  scratchCanvas.width = w;
+  scratchCanvas.height = h;
+  const scratchCtx = scratchCanvas.getContext('2d', { willReadFrequently: true });
+  if (!scratchCtx) return null;
+
+  const colorCanvas = document.createElement('canvas');
+  colorCanvas.width = w;
+  colorCanvas.height = h;
+  const colorCtx = colorCanvas.getContext('2d');
+  if (!colorCtx) return null;
 
   const sampleEcmwfTotal = (u: number, vSouthUp: number): number => {
     if (!ecmwfBuf128x64) return 1.0;
@@ -796,94 +690,226 @@ export function buildGeoSatTexturesFromImage(
     return (c00 * (1 - tx) + c10 * tx) * (1 - ty) + (c01 * (1 - tx) + c11 * tx) * ty;
   };
 
-  const sub = computeSubsolarPoint(new Date());
-  const subLatRad = sub.latDeg * DEG2RAD;
-  const subLonRad = sub.lonDeg * DEG2RAD;
-  const sinSubLat = Math.sin(subLatRad);
-  const cosSubLat = Math.cos(subLatRad);
-
-  const satCloudRaw = new Float32Array(totalPx);
-  const irCloudArr = new Float32Array(totalPx);
-  const diskMaskArr = new Float32Array(totalPx);
-  const chromaArr = new Float32Array(totalPx);
+  const latDegArr = new Float32Array(h);
+  const sinLatArr = new Float32Array(h);
+  const cosLatArr = new Float32Array(h);
+  const vSouthUpArr = new Float32Array(h);
   for (let y = 0; y < h; y++) {
     const vNorthUp = (y + 0.5) / h;
-    const vSouthUp = 1 - vNorthUp;
+    vSouthUpArr[y] = 1 - vNorthUp;
     const latDeg = 90 - vNorthUp * 180;
     const latRad = latDeg * DEG2RAD;
-    const sinLat = Math.sin(latRad);
-    const cosLat = Math.cos(latRad);
-    for (let x = 0; x < w; x++) {
-      const idx = y * w + x;
-      if (isCovered[idx] <= 0.5) continue;
+    latDegArr[y] = latDeg;
+    sinLatArr[y] = Math.sin(latRad);
+    cosLatArr[y] = Math.cos(latRad);
+  }
 
-      const u = (x + 0.5) / w;
-      const lonDeg = u * 360 - 180;
-      const cosV_H = cosLat * Math.cos((lonDeg - 140.7) * DEG2RAD);
-      const cosV_W = cosLat * Math.cos((lonDeg + 137.0) * DEG2RAD);
-      const cosV_E = cosLat * Math.cos((lonDeg + 75.2) * DEG2RAD);
-      const bestCosView = Math.max(cosV_H, cosV_W, cosV_E);
+  const uArr = new Float32Array(w);
+  const lonDegArr = new Float32Array(w);
+  const lonRadArr = new Float32Array(w);
+  for (let x = 0; x < w; x++) {
+    const u = (x + 0.5) / w;
+    const lonDeg = u * 360 - 180;
+    uArr[x] = u;
+    lonDegArr[x] = lonDeg;
+    lonRadArr[x] = lonDeg * DEG2RAD;
+  }
 
-      const p = idx * 4;
-      const edgeFeather = clamp01((blur[idx] - 0.52) / 0.48);
-      const satDiskFade = smoothstep01(0.18, 0.56, bestCosView);
-      diskMaskArr[idx] = edgeFeather * satDiskFade;
-      const r = rgba[p] / 255;
-      const g = rgba[p + 1] / 255;
-      const b = rgba[p + 2] / 255;
-      const vMax = Math.max(r, g, b);
-      const vMin = Math.min(r, g, b);
-      const vSat = (vMax - vMin) / Math.max(vMax, 1e-4);
+  const now = new Date();
+  const subNow = computeSubsolarPoint(now);
+  const subObs = computeSubsolarPoint(new Date(now.getTime() - 30 * 60_000));
+  const subLatRadNow = subNow.latDeg * DEG2RAD;
+  const subLonRadNow = subNow.lonDeg * DEG2RAD;
+  const sinSubLatNow = Math.sin(subLatRadNow);
+  const cosSubLatNow = Math.cos(subLatRadNow);
+  const subLatRadObs = subObs.latDeg * DEG2RAD;
+  const subLonRadObs = subObs.lonDeg * DEG2RAD;
+  const sinSubLatObs = Math.sin(subLatRadObs);
+  const cosSubLatObs = Math.cos(subLatRadObs);
 
-      const chroma = smoothstep01(0.14, 0.36, vSat) * smoothstep01(0.28, 0.52, vMax);
-      const grayCloud = Math.pow(smoothstep01(0.42, 0.96, vMax), 1.25);
-      let irCloud = Math.max(grayCloud, chroma * 0.92);
+  const irWSum = new Float32Array(totalPx);
+  const irCloudSum = new Float32Array(totalPx);
+  const chromaSum = new Float32Array(totalPx);
+  const colorRSum = new Float32Array(totalPx);
+  const colorGSum = new Float32Array(totalPx);
+  const colorBSum = new Float32Array(totalPx);
+  const visWSum = new Float32Array(totalPx);
+  const visCloudSum = new Float32Array(totalPx);
+  const maxVisCov = new Float32Array(totalPx);
+  const diskMaskAcc = new Float32Array(totalPx);
 
-      const ecmwfCov = ecmwfBuf128x64 ? sampleEcmwfTotal(u, vSouthUp) : 1.0;
-      if (ecmwfBuf128x64) {
-        const coldLatWeight = smoothstep01(34, 48, Math.abs(latDeg));
-        const coldGuard =
-          1 - coldLatWeight * (1 - Math.max(chroma, smoothstep01(0.04, 0.22, ecmwfCov)));
-        irCloud *= coldGuard;
+  const irCov = new Float32Array(totalPx);
+  const visCov = new Float32Array(totalPx);
+  const cosLonDiff = new Float32Array(w);
+
+  for (const sat of bundle.satellites) {
+    scratchCtx.clearRect(0, 0, w, h);
+    scratchCtx.drawImage(sat.irImg, 0, 0, w, h);
+    let irRgba: Uint8ClampedArray;
+    try {
+      irRgba = scratchCtx.getImageData(0, 0, w, h).data;
+    } catch {
+      continue;
+    }
+
+    for (let i = 0; i < totalPx; i++) {
+      irCov[i] = irRgba[i * 4 + 3] >= 8 ? 1 : 0;
+    }
+    const irBlur = boxSmoothPeriodicChannel(irCov, w, h, 24);
+
+    let visRgba: Uint8ClampedArray | null = null;
+    let visBlur: Float32Array | null = null;
+    if (sat.visImg) {
+      scratchCtx.clearRect(0, 0, w, h);
+      scratchCtx.drawImage(sat.visImg, 0, 0, w, h);
+      try {
+        visRgba = scratchCtx.getImageData(0, 0, w, h).data;
+        for (let i = 0; i < totalPx; i++) {
+          visCov[i] = visRgba[i * 4 + 3] >= 8 ? 1 : 0;
+        }
+        visBlur = boxSmoothPeriodicChannel(visCov, w, h, 24);
+      } catch {
+        visRgba = null;
+        visBlur = null;
       }
+    }
 
-      let satCloud = irCloud;
-      if (visRgba && visRgba[p + 3] >= 8) {
-        const lonRad = lonDeg * DEG2RAD;
-        const cosZ = sinLat * sinSubLat + cosLat * cosSubLat * Math.cos(lonRad - subLonRad);
-        const dayWeight = smoothstep01(0.20, 0.42, cosZ);
-        const viewGuard = smoothstep01(0.40, 0.62, bestCosView);
-        const visWeight = dayWeight * viewGuard;
-        if (visWeight > 0.005) {
-          const visRaw = visRgba[p] / 255;
-          const visAlbedo = clamp01(visRaw / Math.max(cosZ, 0.26));
-          let visCloud = Math.pow(smoothstep01(0.16, 0.72, visAlbedo), 1.05);
-          if (ecmwfBuf128x64 && Math.abs(latDeg) > 32 && visAlbedo < 0.36) {
-            const dryLat = smoothstep01(32, 40, Math.abs(latDeg));
-            const lowAlb = 1 - smoothstep01(0.24, 0.36, visAlbedo);
-            const desertGuard =
-              1 - dryLat * lowAlb * (1 - smoothstep01(0.02, 0.14, ecmwfCov)) * 0.72;
-            visCloud *= desertGuard;
+    for (let x = 0; x < w; x++) {
+      cosLonDiff[x] = Math.cos((lonDegArr[x] - sat.config.satLonDeg) * DEG2RAD);
+    }
+    const isSqrtVis = sat.config.visGamma === 2.0;
+
+    for (let y = 0; y < h; y++) {
+      const latDeg = latDegArr[y];
+      const absLat = Math.abs(latDeg);
+      const sinLat = sinLatArr[y];
+      const cosLat = cosLatArr[y];
+      const vSouthUp = vSouthUpArr[y];
+      const rowOff = y * w;
+
+      for (let x = 0; x < w; x++) {
+        const idx = rowOff + x;
+        if (irCov[idx] <= 0.5) continue;
+
+        const cosView = cosLat * cosLonDiff[x];
+        if (cosView <= 0.14) continue;
+
+        const irFeather = clamp01((irBlur[idx] - 0.52) / 0.48);
+        if (irFeather <= 0.001) continue;
+
+        const angW = Math.pow(smoothstep01(0.16, 0.72, cosView), 2.8);
+        const wIr = angW * irFeather;
+        if (wIr <= 1e-4) continue;
+
+        const satDiskFade = irFeather * smoothstep01(0.18, 0.56, cosView);
+        if (satDiskFade > diskMaskAcc[idx]) {
+          diskMaskAcc[idx] = satDiskFade;
+        }
+
+        const p = idx * 4;
+        const irR = irRgba[p];
+        const irG = irRgba[p + 1];
+        const irB = irRgba[p + 2];
+        const r = irR / 255;
+        const g = irG / 255;
+        const b = irB / 255;
+        const vMax = Math.max(r, g, b);
+        const vMin = Math.min(r, g, b);
+        const vSat = (vMax - vMin) / Math.max(vMax, 1e-4);
+
+        const chroma = smoothstep01(0.14, 0.36, vSat) * smoothstep01(0.28, 0.52, vMax);
+        const grayCloud = Math.pow(smoothstep01(0.42, 0.96, vMax), 1.25);
+        let irCloud = Math.max(grayCloud, chroma * 0.92);
+
+        const u = uArr[x];
+        let ecmwfCov = 1.0;
+        let ecmwfSampled = false;
+        if (ecmwfBuf128x64 && absLat > 34) {
+          ecmwfCov = sampleEcmwfTotal(u, vSouthUp);
+          ecmwfSampled = true;
+          const coldLatWeight = smoothstep01(34, 48, absLat);
+          const coldGuard =
+            1 - coldLatWeight * (1 - Math.max(chroma, smoothstep01(0.04, 0.22, ecmwfCov)));
+          irCloud *= coldGuard;
+        }
+
+        irWSum[idx] += wIr;
+        irCloudSum[idx] += irCloud * wIr;
+        chromaSum[idx] += chroma * wIr;
+        colorRSum[idx] += irR * wIr;
+        colorGSum[idx] += irG * wIr;
+        colorBSum[idx] += irB * wIr;
+
+        if (visRgba && visBlur && visCov[idx] > 0.5 && cosView > 0.40) {
+          const visFeather = clamp01((visBlur[idx] - 0.52) / 0.48);
+          if (visFeather > 0.002) {
+            const lonRad = lonRadArr[x];
+            const cosZNow =
+              sinLat * sinSubLatNow + cosLat * cosSubLatNow * Math.cos(lonRad - subLonRadNow);
+            const cosZObs =
+              sinLat * sinSubLatObs + cosLat * cosSubLatObs * Math.cos(lonRad - subLonRadObs);
+            const cosZMin = Math.min(cosZNow, cosZObs);
+            const dayWeight = smoothstep01(0.22, 0.44, cosZMin);
+            if (dayWeight > 0.005) {
+              const cosZDen = Math.max(Math.max(cosZNow, cosZObs), 0.28);
+              const viewGuard = smoothstep01(0.42, 0.66, cosView);
+              const visRaw = visRgba[p] / 255;
+              const visLin = isSqrtVis ? visRaw * visRaw : visRaw;
+              const rayleigh = (0.016 / Math.max(cosView, 0.40)) * (1 + 0.35 / cosZDen);
+              const visAlbedo = clamp01((visLin - rayleigh) / cosZDen);
+              let visCloud = Math.pow(smoothstep01(0.14, 0.70, visAlbedo), 1.05);
+              if (ecmwfBuf128x64 && absLat > 32 && visAlbedo < 0.34) {
+                if (!ecmwfSampled) {
+                  ecmwfCov = sampleEcmwfTotal(u, vSouthUp);
+                }
+                const dryLat = smoothstep01(32, 40, absLat);
+                const lowAlb = 1 - smoothstep01(0.22, 0.34, visAlbedo);
+                const desertGuard =
+                  1 - dryLat * lowAlb * (1 - smoothstep01(0.02, 0.14, ecmwfCov)) * 0.72;
+                visCloud *= desertGuard;
+              }
+              const visAngW = Math.pow(smoothstep01(0.40, 0.70, cosView), 2.2) * visFeather;
+              visWSum[idx] += visAngW;
+              visCloudSum[idx] += visCloud * dayWeight * visAngW;
+              const vCov = viewGuard * visFeather;
+              if (vCov > maxVisCov[idx]) {
+                maxVisCov[idx] = vCov;
+              }
+            }
           }
-          satCloud = Math.max(irCloud, visCloud * visWeight);
         }
       }
-
-      satCloudRaw[idx] = satCloud;
-      irCloudArr[idx] = irCloud;
-      chromaArr[idx] = chroma;
     }
   }
 
   const maskBuf = new Uint8Array(totalPx * 4);
+  const colorImgData = colorCtx.createImageData(w, h);
+  const colorData = colorImgData.data;
+
   for (let i = 0; i < totalPx; i++) {
-    if (isCovered[i] <= 0.5) continue;
+    const wIrTot = irWSum[i];
+    const dMask = diskMaskAcc[i];
+    if (wIrTot <= 1e-4 || dMask <= 0.001) continue;
+
+    const invW = 1 / wIrTot;
+    const irCloud = irCloudSum[i] * invW;
+    const chroma = chromaSum[i] * invW;
+    const visCloud = visWSum[i] > 1e-4 ? (visCloudSum[i] / visWSum[i]) * maxVisCov[i] : 0;
+    const satCloud = Math.max(irCloud, visCloud);
+
     const p = i * 4;
-    maskBuf[p] = Math.round(clamp01(satCloudRaw[i]) * 255);
-    maskBuf[p + 1] = Math.round(diskMaskArr[i] * 255);
-    maskBuf[p + 2] = Math.round(clamp01(chromaArr[i]) * 255);
-    maskBuf[p + 3] = Math.round(clamp01(irCloudArr[i]) * 255);
+    maskBuf[p] = Math.round(clamp01(satCloud) * 255);
+    maskBuf[p + 1] = Math.round(clamp01(dMask) * 255);
+    maskBuf[p + 2] = Math.round(clamp01(chroma) * 255);
+    maskBuf[p + 3] = Math.round(clamp01(irCloud) * 255);
+
+    colorData[p] = Math.min(255, Math.round(colorRSum[i] * invW));
+    colorData[p + 1] = Math.min(255, Math.round(colorGSum[i] * invW));
+    colorData[p + 2] = Math.min(255, Math.round(colorBSum[i] * invW));
+    colorData[p + 3] = 255;
   }
+
+  colorCtx.putImageData(colorImgData, 0, 0);
 
   const maskTex = new THREE.DataTexture(maskBuf, w, h, THREE.RGBAFormat, THREE.UnsignedByteType);
   maskTex.flipY = true;
@@ -895,7 +921,7 @@ export function buildGeoSatTexturesFromImage(
   maskTex.magFilter = THREE.LinearFilter;
   maskTex.needsUpdate = true;
 
-  const colorTex = new THREE.Texture(img);
+  const colorTex = new THREE.Texture(colorCanvas);
   colorTex.generateMipmaps = true;
   colorTex.colorSpace = THREE.SRGBColorSpace;
   colorTex.wrapS = THREE.RepeatWrapping;
@@ -958,7 +984,9 @@ export async function fetchGibsLatestTimestamps(forceRefresh = false): Promise<{
  * NASA GIBS GPM IMERG 30-min real-time precipitation radar WMS layer (EPSG:4326).
  */
 export async function fetchLivePrecipTexture(forceRefresh = false): Promise<THREE.Texture | null> {
-  const bucket = forceRefresh ? `&_t=${Math.floor(Date.now() / (15 * 60_000))}` : '';
+  const bucket = forceRefresh
+    ? `&_t=${Date.now()}`
+    : `&_t=${Math.floor(Date.now() / (15 * 60_000))}`;
   const url =
     'https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?service=WMS&request=GetMap&version=1.3.0&layers=IMERG_Precipitation_Rate_30min&styles=&format=image/png&transparent=true&width=1024&height=512&crs=EPSG:4326&bbox=-90,-180,90,180' +
     bucket;
