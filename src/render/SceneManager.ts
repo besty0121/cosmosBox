@@ -16,6 +16,15 @@ import {
   findDominantBody,
   predictTrajectory,
 } from '../physics/integrator';
+import {
+  computeMaxDv,
+  computeNavballVectors,
+  computeOrbitalElements,
+  computeRemainingDv,
+  computeSoiMap,
+  findSpacecraftPrimary,
+  propagateNBodyForecast,
+} from '../physics/orbitalMechanics';
 import { SimulationEngine } from '../physics/SimulationEngine';
 import {
   AstroPhotoSettings,
@@ -37,11 +46,18 @@ import {
   LiveEarthSatelliteOmm,
   LiveEarthScreenMarker,
   LiveEarthVisualConfig,
+  ManualThrustAxis,
+  MissionState,
+  OrbitForecastSummary,
+  OrbitMarkerScreen,
+  ReferenceFrameMode,
   ScaleMode,
   ScreenLabel,
+  SpacecraftHudTelemetry,
   SpawnTemplate,
   SupernovaEvent,
   TidalDisruptionEvent,
+  TrajectoryForecast,
   Vec3,
 } from '../types/cosmos';
 import { DEFAULT_LIVE_EARTH_CONFIG } from '../services/liveEarthService';
@@ -62,6 +78,8 @@ import {
 } from './DirectorEngine';
 import { GalaxyRenderer } from './GalaxyRenderer';
 import { HighEnergyRenderer } from './HighEnergyRenderer';
+import { OrbitOverlayRenderer } from './OrbitOverlayRenderer';
+import { computePlayableOrbitLift } from './SpacecraftVisuals';
 import { ScienceOverlays } from './overlays/ScienceOverlays';
 import { SpacetimeGrid } from './overlays/SpacetimeGrid';
 import { textureAtlas } from './TextureAtlas';
@@ -126,6 +144,12 @@ export interface SceneCallbacks {
   onEarthSurfaceProbe?: (bodyId: string, lat: number, lon: number) => void;
   onEarthMarkersUpdate?: (markers: LiveEarthScreenMarker[]) => void;
   onCupolaTelemetry?: (telemetry: CupolaTelemetry | null) => void;
+  onSpacecraftHudTick?: (
+    hud: SpacecraftHudTelemetry | null,
+    summary: OrbitForecastSummary | null,
+    markers: OrbitMarkerScreen[],
+    mission: MissionState | null
+  ) => void;
 }
 
 export class SceneManager {
@@ -145,6 +169,7 @@ export class SceneManager {
   private highEnergyRenderer: HighEnergyRenderer;
   private spacetimeGrid: SpacetimeGrid;
   private scienceOverlays: ScienceOverlays;
+  private orbitOverlayRenderer: OrbitOverlayRenderer;
   private wormholeTunnelFx: WormholeTunnelFX;
   private starfield: THREE.Points;
 
@@ -270,6 +295,23 @@ export class SceneManager {
   private disposed = false;
   private liveEarthConfig: LiveEarthVisualConfig = { ...DEFAULT_LIVE_EARTH_CONFIG };
   private lastProjectedEarthMarkers = false;
+  public spacecraftTargetId: string | null = null;
+  public referenceFrameMode: ReferenceFrameMode = 'inertial';
+  private cachedForecast: TrajectoryForecast | null = null;
+  private forecastNeedsRefresh = true;
+  private forecastTimer = 0;
+  private hudTickTimer = 0;
+  private lastSentSpacecraftHud = false;
+  private craftSunLight: THREE.DirectionalLight;
+  private craftRimLight: THREE.DirectionalLight;
+  private craftHemiLight: THREE.HemisphereLight;
+  private craftEnvRT: THREE.WebGLRenderTarget | null = null;
+  private scenarioOverviewConfig: {
+    distanceAU: number;
+    focusBodyName?: string;
+    cameraAngles?: { azimuthDeg: number; elevationDeg: number };
+  } | null = null;
+  private tmpCraftLightDir = new THREE.Vector3();
 
   constructor(container: HTMLElement, engine: SimulationEngine, callbacks: SceneCallbacks) {
     this.container = container;
@@ -301,7 +343,7 @@ export class SceneManager {
     this.controls.rotateSpeed = 0.65;
     this.controls.zoomSpeed = 1.15;
     this.controls.panSpeed = 0.8;
-    this.controls.minDistance = 0.05;
+    this.controls.minDistance = 0.0008;
     this.controls.maxDistance = 24000;
 
     // Half-resolution bloom with tuned threshold so Sun surface granules stay rich & detailed while active rims glow
@@ -323,12 +365,41 @@ export class SceneManager {
     this.starfield = this.createStarfield();
     this.scene.add(this.starfield);
 
+    // High-contrast hard-vacuum three-point PBR lighting + specular space IBL cubemap
+    // (custom ShaderMaterial planets & stars ignore scene lights so celestial appearance stays untouched)
+    this.craftHemiLight = new THREE.HemisphereLight(0x6ca6e8, 0x0a101d, 0.45);
+    this.scene.add(this.craftHemiLight);
+
+    this.craftSunLight = new THREE.DirectionalLight(0xfff8f0, 3.9);
+    this.craftSunLight.position.set(50, 30, 40);
+    this.scene.add(this.craftSunLight);
+    this.scene.add(this.craftSunLight.target);
+
+    this.craftRimLight = new THREE.DirectionalLight(0x8cc8ff, 0.95);
+    this.craftRimLight.position.set(-50, 22, -40);
+    this.scene.add(this.craftRimLight);
+    this.scene.add(this.craftRimLight.target);
+
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    const envScene = new THREE.Scene();
+    envScene.background = new THREE.Color(0x050912);
+    const envEarthshine = new THREE.HemisphereLight(0x3e78c8, 0x050810, 1.6);
+    const envSolarDisc = new THREE.DirectionalLight(0xfff4e2, 7.5);
+    envSolarDisc.position.set(1, 0.65, 0.75);
+    const envDeepRim = new THREE.DirectionalLight(0x4a8be0, 1.4);
+    envDeepRim.position.set(-1, -0.4, -0.7);
+    envScene.add(envEarthshine, envSolarDisc, envDeepRim);
+    this.craftEnvRT = pmrem.fromScene(envScene, 0.03);
+    this.scene.environment = this.craftEnvRT.texture;
+    pmrem.dispose();
+
     this.bodyRenderer = new BodyRenderer(this.scene, textures);
     this.debrisRenderer = new DebrisRenderer(this.scene);
     this.galaxyRenderer = new GalaxyRenderer(this.scene);
     this.highEnergyRenderer = new HighEnergyRenderer(this.scene);
     this.spacetimeGrid = new SpacetimeGrid(this.scene);
     this.scienceOverlays = new ScienceOverlays(this.scene);
+    this.orbitOverlayRenderer = new OrbitOverlayRenderer(this.scene);
     this.wormholeTunnelFx = new WormholeTunnelFX(this.scene, textures.milkyWay);
 
     // Spawn reference plane & preview meshes
@@ -386,32 +457,31 @@ export class SceneManager {
     this.animate();
   }
 
-  public frameScenario(
+  private applyOverviewFraming(
     distanceAU: number,
     focusBodyName?: string,
-    cameraAngles?: { azimuthDeg: number; elevationDeg: number }
+    cameraAngles?: { azimuthDeg: number; elevationDeg: number },
+    preserveSelection = false
   ): void {
-    if (!this.inWormholeMidpoint && this.wormholeTransit) {
-      this.wormholeTransit = null;
-      this.wormholeTunnelFx.setActive(false);
-      this.bodyRenderer.setWormholeTransitState(null, 0);
-      this.callbacks.onWormholeTransitChange?.(null);
-    }
     this.exitSpecialCameraMode(false);
     this.originMeters = { x: 0, y: 0, z: 0 };
     if (focusBodyName) {
       const target = this.engine.bodies.find((b) => b.name === focusBodyName);
       this.focusBodyId = target ? target.id : null;
-      this.selectedBodyId = target ? target.id : null;
+      if (!preserveSelection) {
+        this.selectedBodyId = target ? target.id : null;
+      }
       if (target) {
         this.originMeters = { ...target.position };
       }
     } else {
       this.focusBodyId = null;
-      this.selectedBodyId = null;
+      if (!preserveSelection) {
+        this.selectedBodyId = null;
+      }
     }
 
-    const dist = Math.max(distanceAU, 0.015) * SCENE_UNITS_PER_AU;
+    const dist = Math.max(distanceAU, 0.002) * SCENE_UNITS_PER_AU;
     this.controls.target.set(0, 0, 0);
     if (cameraAngles) {
       const az = (cameraAngles.azimuthDeg * Math.PI) / 180;
@@ -427,6 +497,35 @@ export class SceneManager {
     }
     this.camera.up.set(0, 1, 0);
     this.controls.update();
+  }
+
+  public frameScenario(
+    distanceAU: number,
+    focusBodyName?: string,
+    cameraAngles?: { azimuthDeg: number; elevationDeg: number }
+  ): void {
+    this.scenarioOverviewConfig = { distanceAU, focusBodyName, cameraAngles };
+    if (!this.inWormholeMidpoint && this.wormholeTransit) {
+      this.wormholeTransit = null;
+      this.wormholeTunnelFx.setActive(false);
+      this.bodyRenderer.setWormholeTransitState(null, 0);
+      this.callbacks.onWormholeTransitChange?.(null);
+    }
+    this.cachedForecast = null;
+    this.forecastNeedsRefresh = true;
+    this.orbitOverlayRenderer.clear();
+    this.applyOverviewFraming(distanceAU, focusBodyName, cameraAngles, false);
+  }
+
+  public resetCameraToMissionOverview(): void {
+    if (!this.scenarioOverviewConfig) return;
+    const { distanceAU, focusBodyName, cameraAngles } = this.scenarioOverviewConfig;
+    const activeCraft = this.getActiveSpacecraftForHud();
+    if (activeCraft) {
+      this.selectedBodyId = activeCraft.id;
+    }
+    this.applyOverviewFraming(distanceAU, focusBodyName, cameraAngles, true);
+    this.forecastNeedsRefresh = true;
   }
 
   public enterSurfaceView(bodyId: string): boolean {
@@ -1583,53 +1682,119 @@ export class SceneManager {
     const body = this.engine.getBody(id);
     if (!body) return;
 
+    const prevOrigin = { ...this.originMeters };
     this.originMeters = { ...body.position };
-    this.controls.target.set(0, 0, 0);
+    const shiftX = (prevOrigin.x - this.originMeters.x) * METERS_TO_SCENE;
+    const shiftY = (prevOrigin.y - this.originMeters.y) * METERS_TO_SCENE;
+    const shiftZ = (prevOrigin.z - this.originMeters.z) * METERS_TO_SCENE;
+
+    const liftedTarget = new THREE.Vector3(0, 0, 0);
+    if (body.category === 'spacecraft' && this.scaleMode === 'playable') {
+      computePlayableOrbitLift(
+        body.position,
+        this.scaleMode,
+        this.originMeters,
+        this.engine.bodies,
+        (bid) => {
+          const pv = this.bodyRenderer.getVisual(bid);
+          if (!pv) return undefined;
+          return {
+            renderedPos: new THREE.Vector3(
+              pv.renderedPos.x + shiftX,
+              pv.renderedPos.y + shiftY,
+              pv.renderedPos.z + shiftZ
+            ),
+            renderedRadius: pv.renderedRadius,
+          };
+        },
+        liftedTarget
+      );
+    }
+
+    this.controls.target.copy(liftedTarget);
 
     if (zoomCloser) {
       const vis = this.bodyRenderer.getVisual(id);
-      const r = vis ? Math.max(vis.renderedRadius, 0.12) : 2;
-      const mult = body.galaxyType === 'andromeda'
-        ? 18.0
-        : body.galaxyType === 'dwarf_elliptical_compact'
-          ? 12.5
-          : body.galaxyType === 'dwarf_elliptical_diffuse'
-            ? 11.0
-            : body.nebulaType === 'pillars_of_creation'
-              ? 18.0
-              : body.nebulaType === 'ngc6611_cluster'
-                ? 14.0
-                : body.isGravitationalLens
-                  ? 34.0
-              : body.isLensSource
-                ? 6.2
-                : body.isWormhole
-                  ? 9.6
-                  : body.hasRings
-                    ? 5.0
-                    : body.category === 'black_hole'
-                      ? 14.5
-                      : 3.2;
-      const desiredDist = Math.max(r * mult, this.scaleMode === 'real' ? r * 3.8 : 2.6);
-      const dir = new THREE.Vector3();
-      const srcBody = body.isGravitationalLens
-        ? this.engine.bodies.find((b) => b.alive && b.isLensSource)
-        : undefined;
-      if (srcBody) {
-        dir.set(
-          body.position.x - srcBody.position.x,
-          body.position.y - srcBody.position.y,
-          body.position.z - srcBody.position.z
-        );
+      if (body.category === 'spacecraft') {
+        const desiredDist = 0.0046;
+        // Frame spacecraft from an illuminated 3/4 hero angle relative to dominant star
+        const star = this.engine.bodies.find((b) => b.alive && b.category === 'star');
+        const sunVec = star
+          ? new THREE.Vector3(
+              star.position.x - body.position.x,
+              star.position.y - body.position.y,
+              star.position.z - body.position.z
+            ).normalize()
+          : new THREE.Vector3(0.55, 0.35, 0.76).normalize();
+        const up = new THREE.Vector3(0, 1, 0);
+        const side = new THREE.Vector3().crossVectors(up, sunVec).normalize();
+        const heroDir = sunVec
+          .multiplyScalar(0.66)
+          .addScaledVector(side, 0.56)
+          .addScaledVector(up, 0.42)
+          .normalize();
+        this.camera.position.copy(liftedTarget).addScaledVector(heroDir, desiredDist);
+      } else {
+        const r = vis ? Math.max(vis.renderedRadius, 0.12) : 2;
+        const mult = body.galaxyType === 'andromeda'
+          ? 18.0
+          : body.galaxyType === 'dwarf_elliptical_compact'
+            ? 12.5
+            : body.galaxyType === 'dwarf_elliptical_diffuse'
+              ? 11.0
+              : body.nebulaType === 'pillars_of_creation'
+                ? 18.0
+                : body.nebulaType === 'ngc6611_cluster'
+                  ? 14.0
+                  : body.isGravitationalLens
+                    ? 34.0
+                : body.isLensSource
+                  ? 6.2
+                  : body.isWormhole
+                    ? 9.6
+                    : body.hasRings
+                      ? 5.0
+                      : body.category === 'black_hole'
+                        ? 14.5
+                        : 3.2;
+        const desiredDist = Math.max(r * mult, this.scaleMode === 'real' ? r * 3.8 : 2.6);
+        const dir = new THREE.Vector3();
+        const srcBody = body.isGravitationalLens
+          ? this.engine.bodies.find((b) => b.alive && b.isLensSource)
+          : undefined;
+        if (srcBody) {
+          dir.set(
+            body.position.x - srcBody.position.x,
+            body.position.y - srcBody.position.y,
+            body.position.z - srcBody.position.z
+          );
+        }
+        if (dir.lengthSq() < 1e-6) {
+          dir.copy(this.camera.position);
+        }
+        if (dir.lengthSq() < 0.01) dir.set(0.35, 0.28, 0.89);
+        dir.normalize();
+        this.camera.position.copy(dir.multiplyScalar(desiredDist));
       }
-      if (dir.lengthSq() < 1e-6) {
-        dir.copy(this.camera.position);
-      }
-      if (dir.lengthSq() < 0.01) dir.set(0.35, 0.28, 0.89);
-      dir.normalize();
-      this.camera.position.copy(dir.multiplyScalar(desiredDist));
     }
     this.controls.update();
+    if (body.category === 'spacecraft') {
+      this.forecastNeedsRefresh = true;
+    }
+  }
+
+  public invalidateOrbitForecast(): void {
+    this.forecastNeedsRefresh = true;
+  }
+
+  public setSpacecraftTarget(targetId: string | null): void {
+    this.spacecraftTargetId = targetId;
+    this.forecastNeedsRefresh = true;
+  }
+
+  public setReferenceFrameMode(mode: ReferenceFrameMode): void {
+    this.referenceFrameMode = mode;
+    this.forecastNeedsRefresh = true;
   }
 
   public setLiveEarthConfig(config: LiveEarthVisualConfig): void {
@@ -2521,6 +2686,39 @@ export class SceneManager {
     }
   };
 
+  private getActiveSpacecraftForHud(): CelestialBody | null {
+    const selected = this.engine.getBody(this.selectedBodyId);
+    if (selected && selected.category === 'spacecraft') {
+      return selected;
+    }
+    if (this.engine.activeMission) {
+      const mCraft = this.engine.bodies.find(
+        (b) => b.alive && b.category === 'spacecraft' && b.name === this.engine.activeMission?.spacecraftName
+      );
+      if (mCraft) return mCraft;
+    }
+    return null;
+  }
+
+  private mapKeyToManualThrustAxis(code: string): ManualThrustAxis | null {
+    switch (code) {
+      case 'KeyI':
+        return 'prograde';
+      case 'KeyK':
+        return 'retrograde';
+      case 'KeyJ':
+        return 'normal';
+      case 'KeyL':
+        return 'antinormal';
+      case 'KeyU':
+        return 'radial_out';
+      case 'KeyO':
+        return 'radial_in';
+      default:
+        return null;
+    }
+  }
+
   private handleFlightKeyDown = (e: KeyboardEvent): void => {
     if (
       e.target instanceof HTMLInputElement ||
@@ -2531,17 +2729,39 @@ export class SceneManager {
     }
     if (this.cameraMode === 'flight') {
       this.flightKeys.add(e.code);
+      return;
+    }
+    const axis = this.mapKeyToManualThrustAxis(e.code);
+    if (axis) {
+      const craft = this.getActiveSpacecraftForHud();
+      if (craft?.propulsion) {
+        craft.propulsion.manualAxis = axis;
+        this.forecastNeedsRefresh = true;
+      }
     }
   };
 
   private handleFlightKeyUp = (e: KeyboardEvent): void => {
     this.flightKeys.delete(e.code);
+    if (this.mapKeyToManualThrustAxis(e.code)) {
+      for (const b of this.engine.bodies) {
+        if (b.alive && b.category === 'spacecraft' && b.propulsion) {
+          b.propulsion.manualAxis = null;
+        }
+      }
+      this.forecastNeedsRefresh = true;
+    }
   };
 
   private handleWindowBlur = (): void => {
     this.flightKeys.clear();
     this.isDraggingFlightLook = false;
     this.isDraggingFlightRoll = false;
+    for (const b of this.engine.bodies) {
+      if (b.alive && b.category === 'spacecraft' && b.propulsion) {
+        b.propulsion.manualAxis = null;
+      }
+    }
   };
 
   private handleVisibilityChange = (): void => {
@@ -2647,9 +2867,9 @@ export class SceneManager {
         ? 0.002
         : this.cameraMode === 'flight' || this.cameraMode === 'director'
           ? Math.max(0.004, Math.min(0.5, camDist * 0.04))
-          : Math.max(0.0004, Math.min(2.0, camDist * 0.002));
+          : THREE.MathUtils.clamp(camDist * 0.015, 0.00012, 0.05);
     const desiredFar = Math.max(60000, camDist * 250);
-    if (Math.abs(this.camera.near - desiredNear) / this.camera.near > 0.15) {
+    if (Math.abs(this.camera.near - desiredNear) / this.camera.near > 0.06) {
       this.camera.near = desiredNear;
       this.camera.far = desiredFar;
       this.camera.updateProjectionMatrix();
@@ -2670,6 +2890,49 @@ export class SceneManager {
       this.engine.cmeWaves,
       this.graphicsQuality
     );
+
+    // Keep focused spacecraft dead-center when playable-scale lift offsets it radially from parent planet
+    if (this.cameraMode === 'orbit' && this.focusBodyId) {
+      const fBody = this.engine.getBody(this.focusBodyId);
+      if (fBody?.category === 'spacecraft') {
+        const fVis = this.bodyRenderer.getVisual(fBody.id);
+        if (fVis) {
+          const dx = fVis.renderedPos.x - this.controls.target.x;
+          const dy = fVis.renderedPos.y - this.controls.target.y;
+          const dz = fVis.renderedPos.z - this.controls.target.z;
+          if (dx * dx + dy * dy + dz * dz > 1e-12) {
+            this.controls.target.copy(fVis.renderedPos);
+            this.camera.position.x += dx;
+            this.camera.position.y += dy;
+            this.camera.position.z += dz;
+          }
+        }
+      }
+    }
+
+    // Orient sun-tracking key & rim lights for metallic/ceramic PBR spacecraft models
+    const focusCraft = this.getActiveSpacecraftForHud();
+    const craftVisForLight = focusCraft ? this.bodyRenderer.getVisual(focusCraft.id) : undefined;
+    const lightAnchor = craftVisForLight ? craftVisForLight.renderedPos : this.controls.target;
+    const starBody = this.engine.bodies.find((b) => b.alive && b.category === 'star');
+    const starVis = starBody ? this.bodyRenderer.getVisual(starBody.id) : undefined;
+    if (starVis) {
+      this.tmpCraftLightDir.subVectors(starVis.renderedPos, lightAnchor);
+      if (this.tmpCraftLightDir.lengthSq() > 1e-6) {
+        this.tmpCraftLightDir.normalize();
+      } else {
+        this.tmpCraftLightDir.set(0.6, 0.5, 0.6).normalize();
+      }
+    } else {
+      this.tmpCraftLightDir.set(0.6, 0.5, 0.6).normalize();
+    }
+    this.craftSunLight.position.copy(lightAnchor).addScaledVector(this.tmpCraftLightDir, 50);
+    this.craftSunLight.target.position.copy(lightAnchor);
+    this.craftRimLight.position
+      .copy(lightAnchor)
+      .addScaledVector(this.tmpCraftLightDir, -50)
+      .add(new THREE.Vector3(0, 22, 0));
+    this.craftRimLight.target.position.copy(lightAnchor);
     this.debrisRenderer.sync(this.engine.debris.particles, this.originMeters);
     this.galaxyRenderer.sync(this.engine.galaxy.stars, this.originMeters);
     this.highEnergyRenderer.sync(
@@ -2743,6 +3006,7 @@ export class SceneManager {
         const projected: ScreenLabel[] = [];
         for (const b of this.engine.bodies) {
           if (!b.alive) continue;
+          if (b.category === 'spacecraft' && b.id === this.selectedBodyId) continue;
           const vis = this.bodyRenderer.getVisual(b.id);
           if (!vis) continue;
           this.tempProj.copy(vis.renderedPos);
@@ -2791,6 +3055,185 @@ export class SceneManager {
       } else if (this.lastProjectedEarthMarkers) {
         this.lastProjectedEarthMarkers = false;
         this.callbacks.onEarthMarkersUpdate?.([]);
+      }
+    }
+
+    // 5c. N-body trajectory forecast + rotating-frame overlay & compact spacecraft HUD telemetry
+    const activeCraft = this.getActiveSpacecraftForHud();
+    let orbitMarkers: OrbitMarkerScreen[] = [];
+    if (activeCraft && activeCraft.propulsion && !this.astroPhotoActive) {
+      this.forecastTimer += dt;
+      const activeNodeNow =
+        this.engine.maneuverNodes.find(
+          (n) => n.spacecraftId === activeCraft.id && n.state !== 'done'
+        ) ?? null;
+      const isBurning =
+        activeCraft.propulsion.throttle > 0.01 || activeNodeNow?.state === 'burning';
+      const isPlannedSteady =
+        Boolean(activeNodeNow && activeNodeNow.state === 'planned' && !activeNodeNow.autoExecute) &&
+        activeCraft.propulsion.throttle <= 0.01 &&
+        this.engine.simTime < (activeNodeNow?.execSimTime ?? 0) - 2;
+      const canSkipForecast =
+        !this.forecastNeedsRefresh &&
+        Boolean(this.cachedForecast && this.cachedForecast.spacecraftId === activeCraft.id) &&
+        (this.engine.paused || isPlannedSteady);
+      if (
+        !canSkipForecast &&
+        (this.forecastNeedsRefresh ||
+          !this.cachedForecast ||
+          this.cachedForecast.spacecraftId !== activeCraft.id ||
+          this.forecastTimer >= (isBurning ? 0.09 : 0.16))
+      ) {
+        this.forecastTimer = 0;
+        this.forecastNeedsRefresh = false;
+
+        const soiMap = computeSoiMap(this.engine.bodies);
+        const primary = findSpacecraftPrimary(activeCraft, this.engine.bodies, soiMap);
+        let targetBody = this.engine.getBody(this.spacecraftTargetId);
+        if (!targetBody && this.engine.activeMission) {
+          targetBody =
+            this.engine.bodies.find(
+              (b) => b.alive && b.name === this.engine.activeMission?.targetBodyName
+            ) ?? null;
+        }
+        if (targetBody && targetBody.id === activeCraft.id) targetBody = null;
+
+        const activeNode =
+          this.engine.maneuverNodes.find(
+            (n) => n.spacecraftId === activeCraft.id && n.state !== 'done'
+          ) ?? null;
+
+        let refPrimary: CelestialBody | null = null;
+        let refSecondary: CelestialBody | null = null;
+        if (this.referenceFrameMode === 'rotating' && targetBody) {
+          const targetSoi = soiMap.get(targetBody.id) ?? Infinity;
+          if (primary && primary.id !== targetBody.id) {
+            const pSoi = soiMap.get(primary.id) ?? Infinity;
+            const dTP = Math.hypot(
+              targetBody.position.x - primary.position.x,
+              targetBody.position.y - primary.position.y,
+              targetBody.position.z - primary.position.z
+            );
+            if (dTP < pSoi) {
+              refPrimary = primary;
+              refSecondary = targetBody;
+            }
+          }
+          if (!refPrimary && targetSoi < Infinity) {
+            // Find hierarchical parent containing target (e.g. Earth for Moon, Sun for Mars/Jupiter)
+            const candidates = this.engine.bodies
+              .filter(
+                (b) =>
+                  b.alive &&
+                  b.category !== 'spacecraft' &&
+                  b.id !== targetBody!.id &&
+                  b.mass > targetBody!.mass * 20
+              )
+              .sort((a, b) => (soiMap.get(a.id) ?? Infinity) - (soiMap.get(b.id) ?? Infinity));
+            for (const c of candidates) {
+              const cSoi = soiMap.get(c.id) ?? Infinity;
+              const d = Math.hypot(
+                targetBody.position.x - c.position.x,
+                targetBody.position.y - c.position.y,
+                targetBody.position.z - c.position.z
+              );
+              if (d < cSoi) {
+                refPrimary = c;
+                refSecondary = targetBody;
+                break;
+              }
+            }
+          }
+        }
+
+        this.cachedForecast = propagateNBodyForecast(
+          activeCraft,
+          this.engine.bodies,
+          this.engine.simTime,
+          activeNode,
+          targetBody,
+          this.referenceFrameMode,
+          refPrimary,
+          refSecondary
+        );
+      }
+
+      const w = this.container.clientWidth || window.innerWidth;
+      const h = this.container.clientHeight || window.innerHeight;
+      orbitMarkers = this.orbitOverlayRenderer.sync(
+        this.cachedForecast,
+        this.engine.bodies,
+        (id) => this.bodyRenderer.getVisual(id),
+        this.originMeters,
+        this.scaleMode,
+        this.camera,
+        w,
+        h
+      );
+
+      this.hudTickTimer += dt;
+      if (this.hudTickTimer >= 0.085 || !this.lastSentSpacecraftHud) {
+        this.hudTickTimer = 0;
+        this.lastSentSpacecraftHud = true;
+        const prop = activeCraft.propulsion;
+        const primary = findSpacecraftPrimary(activeCraft, this.engine.bodies);
+        const elements = primary
+          ? computeOrbitalElements(activeCraft, primary, this.engine.bodies)
+          : null;
+        const activeNode =
+          this.engine.maneuverNodes.find(
+            (n) => n.spacecraftId === activeCraft.id && n.state !== 'done'
+          ) ?? null;
+        const navball = computeNavballVectors(activeCraft, primary, activeNode);
+
+        const hud: SpacecraftHudTelemetry = {
+          spacecraftId: activeCraft.id,
+          name: activeCraft.name,
+          archetype: prop.archetype,
+          remainingDv: computeRemainingDv(prop),
+          maxDv: computeMaxDv(prop),
+          fuelPct: prop.maxFuelMassKg > 0 ? (prop.fuelMassKg / prop.maxFuelMassKg) * 100 : 0,
+          throttle: prop.throttle,
+          totalDvUsed: prop.totalDvUsed,
+          manualAxis: prop.manualAxis,
+          elements,
+          navball,
+        };
+        const f = this.cachedForecast;
+        const summary: OrbitForecastSummary | null = f
+          ? {
+              spacecraftId: activeCraft.id,
+              primaryId: f.primaryId,
+              peAltM: f.pePoint ? f.pePoint.altM : elements ? elements.periapsisAltM : null,
+              apAltM: f.apPoint ? f.apPoint.altM : elements ? elements.apoapsisAltM : null,
+              closestApproach: f.closestApproach,
+              phaseAngleDeg: f.phaseAngleDeg,
+              idealPhaseAngleDeg: f.idealPhaseAngleDeg,
+              estimatedTransferDv: f.estimatedTransferDv,
+              transferWindowReady: f.transferWindowReady,
+              hasManeuverPath: f.maneuverPath.length > 1,
+            }
+          : null;
+        const missionClone = this.engine.activeMission
+          ? {
+              ...this.engine.activeMission,
+              steps: this.engine.activeMission.steps.map((s) => ({ ...s })),
+            }
+          : null;
+        this.callbacks.onSpacecraftHudTick?.(hud, summary, orbitMarkers, missionClone);
+      }
+    } else {
+      this.orbitOverlayRenderer.clear();
+      this.cachedForecast = null;
+      if (this.lastSentSpacecraftHud || this.engine.activeMission?.crashed) {
+        this.lastSentSpacecraftHud = false;
+        const missionClone = this.engine.activeMission
+          ? {
+              ...this.engine.activeMission,
+              steps: this.engine.activeMission.steps.map((s) => ({ ...s })),
+            }
+          : null;
+        this.callbacks.onSpacecraftHudTick?.(null, null, [], missionClone);
       }
     }
 
@@ -2865,7 +3308,9 @@ export class SceneManager {
     this.highEnergyRenderer.disposeAll();
     this.spacetimeGrid.dispose();
     this.scienceOverlays.dispose();
+    this.orbitOverlayRenderer.dispose();
     this.wormholeTunnelFx.dispose();
+    this.craftEnvRT?.dispose();
     this.controls.dispose();
     this.renderer.dispose();
     if (dom.parentElement === this.container) {

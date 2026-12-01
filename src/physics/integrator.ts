@@ -33,6 +33,7 @@ export function computeAccelerations(bodies: CelestialBody[]): number {
       // Cosmological gravitational-lensing background sources lie billions of light-years behind the lens
       // (skip local close-range Newtonian collapse between foreground lens & distant background galaxy)
       if (
+        (bi.category === 'spacecraft' && bj.category === 'spacecraft') ||
         (bi.isGravitationalLens && bj.isLensSource) ||
         (bj.isGravitationalLens && bi.isLensSource) ||
         (bi.galaxyType && bj.galaxyType) ||
@@ -55,8 +56,13 @@ export function computeAccelerations(bodies: CelestialBody[]): number {
       const dz = bj.position.z - bi.position.z;
 
       const distSq = dx * dx + dy * dy + dz * dz;
-      const softR = Math.max(bi.radius + bj.radius, 1e5) * 0.05;
-      const softDistSq = distSq + softR * softR;
+      const hasSpacecraft = bi.category === 'spacecraft' || bj.category === 'spacecraft';
+      const softDistSq = hasSpacecraft
+        ? Math.max(distSq, 1e6)
+        : (() => {
+            const softR = Math.max(bi.radius + bj.radius, 1e5) * 0.05;
+            return distSq + softR * softR;
+          })();
       const dist = Math.sqrt(softDistSq);
       const invDist3 = 1 / (softDistSq * dist);
 

@@ -28,6 +28,7 @@ import { DirectorPanel } from './ui/DirectorPanel';
 import { InspectorPanel } from './ui/InspectorPanel';
 import { LiveEarthOverlay } from './ui/LiveEarthOverlay';
 import { SaveLoadModal } from './ui/SaveLoadModal';
+import { SpacecraftHudOverlay } from './ui/SpacecraftHudOverlay';
 import { TopBar } from './ui/TopBar';
 
 export function App() {
@@ -173,6 +174,9 @@ export function App() {
       onCupolaTelemetry: (telemetry) => {
         useCosmosStore.setState({ cupolaTelemetry: telemetry });
       },
+      onSpacecraftHudTick: (hud, summary, markers, mission) => {
+        useCosmosStore.getState().syncSpacecraftHud(hud, summary, markers, mission);
+      },
     });
 
     useCosmosStore.getState().attachRuntime(engine, sceneManager);
@@ -219,7 +223,7 @@ export function App() {
         if (!st.recordingActive) st.resetScenario();
       } else if (e.key === 'g' || e.key === 'G') {
         st.toggleGravityGrid();
-      } else if (e.key === 'l' || e.key === 'L') {
+      } else if ((e.key === 'l' || e.key === 'L') && !st.spacecraftHud) {
         st.toggleLabels();
       } else if (e.key === 'c' || e.key === 'C') {
         st.toggleCinematicTour();
@@ -270,6 +274,7 @@ export function App() {
         <div className="hud-layer">
           <BodyLabelsOverlay />
           <LiveEarthOverlay />
+          <SpacecraftHudOverlay />
           <TopBar />
           <BodyListDrawer />
           <DirectorPanel />

@@ -1658,3 +1658,439 @@ input[type='range'].cosmos-slider::-webkit-slider-thumb {
   padding: 0 9px;
   font-size: 11px;
 }
+
+/* ===================================================
+ * Spacecraft Orbital Mechanics, Planner & Navball HUD
+ * =================================================== */
+.orbit-markers-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 12;
+  overflow: hidden;
+}
+
+.orbit-marker-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(7, 13, 28, 0.84);
+  border: 1px solid rgba(92, 225, 255, 0.55);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+  white-space: nowrap;
+}
+
+.orbit-marker-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.orbit-marker-label {
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.orbit-marker-detail {
+  font-size: 9.5px;
+  color: rgba(208, 226, 250, 0.8);
+}
+
+.spacecraft-mission-card {
+  position: absolute;
+  top: 68px;
+  left: 16px;
+  width: 292px;
+  max-height: calc(100vh - 285px);
+  overflow-y: auto;
+  padding: 9px 11px;
+  z-index: 17;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.spacecraft-mission-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mission-camera-row {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px;
+}
+
+.mission-cam-btn {
+  height: 27px;
+  justify-content: center;
+  font-size: 11px;
+  padding: 0 6px;
+}
+
+.orbit-legend-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: rgba(8, 14, 28, 0.72);
+  border: 1px solid rgba(130, 175, 255, 0.14);
+  font-size: 10px;
+  color: rgba(208, 228, 252, 0.88);
+}
+
+.orbit-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.orbit-legend-swatch {
+  width: 12px;
+  height: 2.5px;
+  border-radius: 99px;
+}
+
+.orbit-legend-swatch.is-cyan {
+  background: #4edbff;
+}
+
+.orbit-legend-swatch.is-gold {
+  background: #ffc857;
+}
+
+.orbit-legend-swatch.is-green {
+  background: #48f5a8;
+}
+
+.mission-cta-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 9px;
+  background: linear-gradient(155deg, rgba(14, 34, 62, 0.86), rgba(9, 20, 42, 0.9));
+  border: 1px solid rgba(92, 225, 255, 0.32);
+}
+
+.mission-cta-box.is-burning {
+  border-color: rgba(255, 186, 72, 0.55);
+  background: linear-gradient(155deg, rgba(48, 30, 12, 0.84), rgba(20, 15, 14, 0.9));
+}
+
+.mission-cta-box.is-win {
+  border-color: rgba(72, 245, 168, 0.52);
+  background: linear-gradient(155deg, rgba(14, 46, 36, 0.86), rgba(10, 24, 22, 0.9));
+}
+
+.mission-cta-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: rgba(218, 236, 255, 0.9);
+}
+
+.mission-cta-btn {
+  width: 100%;
+  height: 31px;
+  border: none;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  color: #061322;
+  transition: transform 0.12s ease, filter 0.15s ease;
+}
+
+.mission-cta-btn:hover {
+  filter: brightness(1.08);
+  transform: translateY(-0.5px);
+}
+
+.mission-cta-btn.is-primary {
+  background: linear-gradient(135deg, #69e4ff 0%, #3caeff 100%);
+  box-shadow: 0 3px 12px rgba(60, 174, 255, 0.34);
+}
+
+.mission-cta-btn.is-amber {
+  background: linear-gradient(135deg, #ffd166 0%, #ff9b3d 100%);
+  box-shadow: 0 3px 12px rgba(255, 155, 61, 0.34);
+}
+
+.mission-cta-btn.is-green {
+  background: linear-gradient(135deg, #6cf7bc 0%, #2dd492 100%);
+  box-shadow: 0 3px 12px rgba(45, 212, 146, 0.34);
+}
+
+.mission-step-row.is-current {
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.mission-step-pulse {
+  width: 9px;
+  height: 9px;
+  margin: 0 2px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #5ce1ff;
+  box-shadow: 0 0 8px #5ce1ff;
+}
+
+.inspector-advanced-toggle {
+  width: 100%;
+  justify-content: space-between;
+  font-size: 11px;
+  height: 28px;
+  margin-top: 2px;
+}
+
+.ref-frame-switch {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 4px;
+  padding: 3px;
+  background: rgba(9, 15, 29, 0.78);
+  border: 1px solid rgba(130, 175, 255, 0.18);
+  border-radius: 8px;
+}
+
+.ref-frame-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 4px 5px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.ref-frame-btn:hover {
+  color: var(--text-primary);
+  background: rgba(92, 225, 255, 0.08);
+}
+
+.ref-frame-btn.active {
+  color: #081221;
+  font-weight: 700;
+  background: linear-gradient(135deg, #6de6ff, #44b5ff);
+}
+
+.mission-checklist {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(130, 175, 255, 0.14);
+}
+
+.mission-step-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.3;
+}
+
+.mission-step-row.is-done {
+  color: #bafce0;
+}
+
+.mission-budget-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 2px;
+  padding-top: 5px;
+  border-top: 1px dashed rgba(130, 175, 255, 0.16);
+  font-size: 10.5px;
+}
+
+.mission-banner-alert {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.mission-banner-alert.is-win {
+  background: rgba(72, 245, 168, 0.14);
+  border: 1px solid rgba(72, 245, 168, 0.48);
+  color: #9effd5;
+}
+
+.mission-banner-alert.is-crash {
+  background: rgba(255, 92, 92, 0.16);
+  border: 1px solid rgba(255, 92, 92, 0.48);
+  color: #ffb8b8;
+}
+
+.spacecraft-navball-panel {
+  position: absolute;
+  bottom: 70px;
+  left: 16px;
+  width: 288px;
+  padding: 9px 11px;
+  z-index: 17;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.navball-gauge-wrap {
+  flex-shrink: 0;
+  width: 108px;
+  height: 108px;
+}
+
+.navball-telemetry {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.navball-burn-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(255, 145, 48, 0.25);
+  border: 1px solid rgba(255, 175, 76, 0.65);
+  color: #ffd38e;
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
+.navball-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 4px;
+  font-size: 10px;
+  color: #e6f2ff;
+}
+
+.navball-kv-grid > div {
+  display: flex;
+  flex-direction: column;
+  background: rgba(12, 20, 38, 0.65);
+  border-radius: 6px;
+  padding: 3px 5px;
+}
+
+.navball-k {
+  font-size: 8.8px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.navball-bar-block {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.navball-bar-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 99px;
+  background: rgba(142, 164, 200, 0.2);
+  overflow: hidden;
+}
+
+.navball-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #3ac7ff 0%, #58f5b8 100%);
+  transition: width 0.12s linear;
+}
+
+.navball-node-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(255, 190, 85, 0.14);
+  border: 1px solid rgba(255, 190, 85, 0.42);
+  color: #ffdd9c;
+  font-size: 9.8px;
+}
+
+.navball-key-hint {
+  font-size: 9.2px;
+  color: rgba(170, 196, 232, 0.72);
+}
+
+.maneuver-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.maneuver-window-card {
+  background: rgba(11, 19, 36, 0.78);
+  border: 1px solid rgba(130, 175, 255, 0.2);
+  border-radius: 8px;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.maneuver-pad-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px;
+}
+
+.maneuver-pad-btn {
+  justify-content: center;
+  height: 28px;
+  font-size: 11px;
+  user-select: none;
+}
+
+@media (max-width: 1640px) {
+  .spacecraft-mission-card {
+    top: 116px;
+    width: 282px;
+    max-height: calc(100vh - 332px);
+  }
+}
+
+@media (max-width: 960px) {
+  .spacecraft-navball-panel {
+    bottom: 84px;
+    width: 244px;
+  }
+}

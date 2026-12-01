@@ -8,7 +8,7 @@ import { G, M_SUN, schwarzschildRadius } from './constants';
 import { DebrisSystem } from './debrisSystem';
 import { syncStarFromMass } from './stellar';
 import { computeRocheLimit } from './thermodynamics';
-import { cloneVec3, distVec3, lenVec3, subVec3 } from './vec3';
+import { cloneVec3, distVec3, lenVec3, normalizeVec3, subVec3 } from './vec3';
 
 /**
  * Resolves physical pairwise collisions with:
@@ -74,6 +74,38 @@ export function resolveCollisions(
       if (rank(b) > rank(a) || (rank(b) === rank(a) && b.mass > a.mass)) {
         survivor = b;
         absorbed = a;
+      }
+
+      // Spacecraft surface impact / crash: crisp atmospheric/surface flash + mark spacecraft lost without damaging planet
+      if (absorbed.category === 'spacecraft') {
+        absorbed.alive = false;
+        const surfNorm = normalizeVec3(subVec3(absorbed.position, survivor.position));
+        const crashPos = {
+          x: survivor.position.x + surfNorm.x * survivor.radius,
+          y: survivor.position.y + surfNorm.y * survivor.radius,
+          z: survivor.position.z + surfNorm.z * survivor.radius,
+        };
+        debris.spawnImpactCloud(
+          crashPos,
+          survivor.velocity,
+          Math.max(400, lenVec3(subVec3(absorbed.velocity, survivor.velocity)) * 0.25),
+          Math.max(800, survivor.radius * 0.008),
+          '#ff9d42',
+          22,
+          3200
+        );
+        collisionsOut.push({
+          position: crashPos,
+          survivorId: survivor.id,
+          absorbedName: absorbed.name,
+          survivorName: survivor.name,
+          impactEnergy: 0.5 * absorbed.mass * Math.pow(lenVec3(subVec3(absorbed.velocity, survivor.velocity)), 2),
+          combinedRadius: survivor.radius,
+          color: '#ff9d42',
+          timestamp: simTime,
+          catastrophic: false,
+        });
+        continue;
       }
 
       const isCompactMerger =
@@ -272,8 +304,14 @@ export function resolveRocheTidalTearing(
   for (let i = 0; i < n; i++) {
     const victim = bodies[i];
     if (!victim.alive) continue;
-    // Black holes & neutron stars do not tidally disrupt from normal planets/stars
-    if (victim.category === 'black_hole' || victim.category === 'neutron_star') continue;
+    // Black holes, neutron stars & spacecraft do not tidally disrupt like fluid bodies
+    if (
+      victim.category === 'black_hole' ||
+      victim.category === 'neutron_star' ||
+      victim.category === 'spacecraft'
+    ) {
+      continue;
+    }
     // White dwarfs are degenerate compact stars; stars near black holes are handled by gradual TDE spaghettification
     if (
       victim.isWhiteDwarf ||

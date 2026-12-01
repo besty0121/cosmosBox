@@ -55,6 +55,13 @@ import {
   MAX_STAR_LIGHTS,
 } from './shaders/bodyShaders';
 import { PILLARS_BCENTER, PILLARS_BSIZE } from './PillarsBaker';
+import {
+  buildSpacecraftAssembly,
+  computePlayableOrbitLift,
+  disposeSpacecraftHandles,
+  SpacecraftMeshHandles,
+  updateSpacecraftVisual,
+} from './SpacecraftVisuals';
 import { PlanetTextures, textureAtlas } from './TextureAtlas';
 
 const SHARED_SPHERE_GEO = new THREE.SphereGeometry(1, 64, 48);
@@ -714,6 +721,7 @@ export interface BodyVisual {
   cometIonTail?: THREE.Mesh;
   cometDustTail?: THREE.Mesh;
   cometParticles?: THREE.Points;
+  spacecraftHandles?: SpacecraftMeshHandles;
   pickMesh: THREE.Mesh;
   trailLine: THREE.Line;
   trailPositions: Float32Array;
@@ -733,6 +741,12 @@ export function computeVisualRadius(
   if (body.nebulaType === 'pillars_of_creation') return 12.5;
   if (body.nebulaType === 'ngc6611_cluster') return 3.2;
 
+  if (body.category === 'spacecraft') {
+    const isRealOverview = scaleMode === 'real' && cameraDistToBody > 0.025;
+    const maxR = isRealOverview ? 0.0085 : 0.92;
+    const factor = isRealOverview ? 0.016 : 0.044;
+    return THREE.MathUtils.clamp(cameraDistToBody * factor, 0.00045, maxR);
+  }
   const realRadius = Math.max(body.radius * METERS_TO_SCENE, 0.00015);
   if (body.isWormhole) {
     return scaleMode === 'real' ? Math.max(realRadius, 1.2) : 2.35;
@@ -809,6 +823,7 @@ export class BodyRenderer {
   private tempWorldOut = new THREE.Vector3();
   private tempCamDir = new THREE.Vector3();
   private tempProjMarker = new THREE.Vector3();
+  private tempTrailPos = new THREE.Vector3();
 
   constructor(scene: THREE.Scene, textures: PlanetTextures) {
     this.scene = scene;
@@ -1224,9 +1239,11 @@ export class BodyRenderer {
     this.bodyLookup.clear();
 
     let starCount = 0;
+    let hasSpacecraft = false;
     for (let i = 0; i < bodies.length; i++) {
       const b = bodies[i];
       if (!b.alive) continue;
+      if (b.category === 'spacecraft') hasSpacecraft = true;
       this.bodyLookup.set(b.id, b);
       if (b.category === 'star' && starCount < MAX_STAR_LIGHTS) {
         this.starPosPool[starCount].set(
@@ -1279,12 +1296,30 @@ export class BodyRenderer {
 
     if (scaleMode === 'playable') {
       for (const body of bodies) {
-        if (!body.alive || !body.parentId) continue;
+        if (!body.alive) continue;
+        const vis = this.visuals.get(body.id);
+        if (!vis) continue;
+        if (body.category === 'spacecraft') {
+          computePlayableOrbitLift(
+            body.position,
+            scaleMode,
+            originMeters,
+            bodies,
+            (id) => this.visuals.get(id),
+            vis.renderedPos
+          );
+          vis.renderedRadius = computeVisualRadius(
+            body,
+            scaleMode,
+            camera.position.distanceTo(vis.renderedPos)
+          );
+          continue;
+        }
+        if (!body.parentId) continue;
         const parent = this.bodyLookup.get(body.parentId);
         if (!parent || !parent.alive) continue;
-        const vis = this.visuals.get(body.id);
         const parentVis = this.visuals.get(parent.id);
-        if (!vis || !parentVis) continue;
+        if (!parentVis) continue;
 
         this.tempOffset.subVectors(vis.renderedPos, parentVis.renderedPos);
         const dist = this.tempOffset.length();
@@ -1380,6 +1415,50 @@ export class BodyRenderer {
               !this.liveEarthConfig.active || this.liveEarthConfig.lightningEnabled ? 1.0 : 0.0;
           }
         }
+      } else if (vis.spacecraftHandles) {
+        vis.tiltGroup.quaternion.identity();
+        vis.surfaceMesh.visible = false;
+        const sc = vis.spacecraftHandles;
+        sc.root.scale.setScalar(r);
+
+        const prop = body.propulsion;
+        const throttle = prop?.throttle ?? 0;
+        let aimX = 0;
+        let aimY = 0;
+        let aimZ = 1;
+        if (prop && throttle > 0.01) {
+          aimX = prop.thrustDirWorld.x;
+          aimY = prop.thrustDirWorld.y;
+          aimZ = prop.thrustDirWorld.z;
+        } else {
+          const parent = body.parentId ? this.bodyLookup.get(body.parentId) : undefined;
+          aimX = parent ? body.velocity.x - parent.velocity.x : body.velocity.x;
+          aimY = parent ? body.velocity.y - parent.velocity.y : body.velocity.y;
+          aimZ = parent ? body.velocity.z - parent.velocity.z : body.velocity.z;
+        }
+        const aimLen = Math.hypot(aimX, aimY, aimZ);
+        if (aimLen > 1e-4) {
+          this.tempOffset.set(aimX / aimLen, aimY / aimLen, aimZ / aimLen);
+          this.tempSunDir.set(0, 0, 1);
+          sc.root.quaternion.setFromUnitVectors(this.tempSunDir, this.tempOffset);
+        }
+
+        const craftCamDist = camera.position.distanceTo(vis.renderedPos);
+        if (starCount > 0) {
+          this.tempSunDir.subVectors(this.starPosPool[0], vis.renderedPos).normalize();
+        } else {
+          this.tempSunDir.set(0.6, 0.5, 0.6).normalize();
+        }
+        updateSpacecraftVisual(sc, {
+          throttle,
+          dt: syncDt,
+          elapsedTime,
+          isSelected: body.id === selectedId,
+          camDist: craftCamDist,
+          renderedRadius: r,
+          seed: body.seed,
+          sunDirWorld: this.tempSunDir,
+        });
       } else {
         vis.tiltGroup.quaternion.identity();
         vis.tiltGroup.rotation.z = body.axialTilt;
@@ -2022,6 +2101,7 @@ export class BodyRenderer {
         body.velocity.z * body.velocity.z;
       vis.trailLine.visible =
         showTrails &&
+        body.category !== 'spacecraft' &&
         body.trail.length > 1 &&
         !body.isLensSource &&
         !body.isGravitationalLens &&
@@ -2036,6 +2116,7 @@ export class BodyRenderer {
           body.isWormhole ? '#68d8ff' : body.category === 'black_hole' ? '#ff8b3d' : body.color
         );
 
+        const maxTrailOpacity = hasSpacecraft ? 0.24 : 0.56;
         for (let i = 0; i < count; i++) {
           const pt = trail[startIdx + i];
           const i3 = i * 3;
@@ -2043,7 +2124,7 @@ export class BodyRenderer {
           vis.trailPositions[i3 + 1] = (pt.y - originMeters.y) * METERS_TO_SCENE;
           vis.trailPositions[i3 + 2] = (pt.z - originMeters.z) * METERS_TO_SCENE;
 
-          const fade = Math.pow(i / Math.max(count - 1, 1), 2.1) * 0.56;
+          const fade = Math.pow(i / Math.max(count - 1, 1), 2.1) * maxTrailOpacity;
           vis.trailColors[i3] = this.tempColor.r * fade;
           vis.trailColors[i3 + 1] = this.tempColor.g * fade;
           vis.trailColors[i3 + 2] = this.tempColor.b * fade;
@@ -2105,6 +2186,7 @@ export class BodyRenderer {
     let useEarthClouds = false;
 
     if (
+      body.category === 'spacecraft' ||
       body.isGravitationalLens ||
       body.isLensSource ||
       body.galaxyType ||
@@ -2511,6 +2593,12 @@ export class BodyRenderer {
       this.scene.add(cometParticles);
     }
 
+    let spacecraftHandles: SpacecraftMeshHandles | undefined;
+    if (body.category === 'spacecraft') {
+      spacecraftHandles = buildSpacecraftAssembly(body.propulsion?.archetype ?? 'chemical');
+      tiltGroup.add(spacecraftHandles.root);
+    }
+
     const pickMesh = new THREE.Mesh(
       SHARED_PICK_GEO,
       new THREE.MeshBasicMaterial({ visible: false })
@@ -2577,6 +2665,7 @@ export class BodyRenderer {
       cometIonTail,
       cometDustTail,
       cometParticles,
+      spacecraftHandles,
       pickMesh,
       trailLine,
       trailPositions,
@@ -2646,6 +2735,9 @@ export class BodyRenderer {
     if (vis.cometParticles) {
       this.scene.remove(vis.cometParticles);
       (vis.cometParticles.material as THREE.Material).dispose();
+    }
+    if (vis.spacecraftHandles) {
+      disposeSpacecraftHandles(vis.spacecraftHandles);
     }
     (vis.pickMesh.material as THREE.Material).dispose();
     vis.trailLine.geometry.dispose();

@@ -11,7 +11,12 @@ export function computeEquilibriumTemperature(
   body: CelestialBody,
   radiators: CelestialBody[]
 ): number {
-  if (body.category === 'star' || body.category === 'black_hole' || body.category === 'neutron_star') {
+  if (
+    body.category === 'star' ||
+    body.category === 'black_hole' ||
+    body.category === 'neutron_star' ||
+    body.category === 'spacecraft'
+  ) {
     return body.temperature;
   }
 
@@ -83,7 +88,12 @@ export function stepThermodynamics(bodies: CelestialBody[], dt: number, enabled:
   for (const body of bodies) {
     if (!body.alive) continue;
 
-    if (body.category === 'star' || body.category === 'black_hole' || body.category === 'neutron_star') {
+    if (
+      body.category === 'star' ||
+      body.category === 'black_hole' ||
+      body.category === 'neutron_star' ||
+      body.category === 'spacecraft'
+    ) {
       body.equilibriumTemp = body.temperature;
       body.habitability = 0;
       continue;

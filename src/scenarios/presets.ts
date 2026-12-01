@@ -2103,6 +2103,381 @@ function createEmptySandbox(): CelestialBody[] {
   return [];
 }
 
+function createApolloLunarMission(): CelestialBody[] {
+  const sun: CelestialBody = {
+    id: nextBodyId('sun'),
+    name: '太阳',
+    category: 'star',
+    mass: M_SUN,
+    radius: R_SUN,
+    position: { x: 0, y: 0, z: 0 },
+    velocity: { x: 0, y: 0, z: 0 },
+    acceleration: { x: 0, y: 0, z: 0 },
+    temperature: 5778,
+    luminosity: L_SUN,
+    albedo: 0,
+    greenhouse: 0,
+    waterFraction: 0,
+    atmosphereDensity: 0,
+    impactHeat: 0,
+    rotationPeriod: 25.4 * DAY,
+    rotationAngle: 0,
+    axialTilt: (7.25 * Math.PI) / 180,
+    color: '#fff1c4',
+    secondaryColor: '#ff9d2e',
+    atmosphereColor: '#ffbe44',
+    seed: 12.34,
+    trail: [{ x: 0, y: 0, z: 0 }],
+    alive: true,
+  };
+
+  const earth = makeOrbitingBody(
+    {
+      name: '地球',
+      category: 'rocky',
+      mass: M_EARTH,
+      radius: R_EARTH,
+      temperature: 288,
+      luminosity: 0,
+      albedo: 0.306,
+      greenhouse: 0.38,
+      waterFraction: 0.71,
+      atmosphereDensity: 1.0,
+      auroraIntensity: 0.55,
+      impactHeat: 0,
+      rotationPeriod: DAY,
+      axialTilt: (23.44 * Math.PI) / 180,
+      color: '#1e6ec7',
+      secondaryColor: '#3f9656',
+      atmosphereColor: '#60b8ff',
+    },
+    sun,
+    { semiMajorAU: 1.0, eccentricity: 0, inclinationDeg: 0, phaseDeg: 215 }
+  );
+
+  const moon = makeOrbitingBody(
+    {
+      name: '月球',
+      category: 'moon',
+      mass: M_MOON,
+      radius: R_MOON,
+      temperature: 220,
+      luminosity: 0,
+      albedo: 0.12,
+      greenhouse: 0,
+      waterFraction: 0,
+      atmosphereDensity: 0,
+      impactHeat: 0,
+      rotationPeriod: 27.32 * DAY,
+      axialTilt: (6.68 * Math.PI) / 180,
+      color: '#b0b3b8',
+      secondaryColor: '#72757c',
+      atmosphereColor: '#000000',
+    },
+    earth,
+    { semiMajorAU: 3.844e8 / AU, eccentricity: 0, inclinationDeg: 0, phaseDeg: 65 }
+  );
+
+  const craft = makeOrbitingBody(
+    {
+      name: '阿波罗指令舱',
+      category: 'spacecraft',
+      mass: 54000,
+      radius: 14,
+      temperature: 290,
+      luminosity: 0,
+      albedo: 0.45,
+      greenhouse: 0,
+      waterFraction: 0,
+      atmosphereDensity: 0,
+      impactHeat: 0,
+      rotationPeriod: 0,
+      axialTilt: 0,
+      color: '#dce8f5',
+      secondaryColor: '#f5b041',
+      atmosphereColor: '#5ce1ff',
+      propulsion: {
+        archetype: 'chemical',
+        dryMassKg: 12000,
+        fuelMassKg: 42000,
+        maxFuelMassKg: 42000,
+        ispSec: 360,
+        maxThrustN: 420000,
+        throttle: 0,
+        thrustDirWorld: { x: 1, y: 0, z: 0 },
+        totalDvUsed: 0,
+        manualAxis: null,
+      },
+    },
+    earth,
+    { semiMajorAU: (R_EARTH + 1.6e6) / AU, eccentricity: 0, inclinationDeg: 0, phaseDeg: -75 }
+  );
+
+  return centerMomentum([sun, earth, moon, craft]);
+}
+
+function createMarsHohmannMission(): CelestialBody[] {
+  const base = createSolarSystem();
+  const sun = base.find((b) => b.name === '太阳')!;
+  const mercury = base.find((b) => b.name === '水星')!;
+  const venus = base.find((b) => b.name === '金星')!;
+  const jupiter = base.find((b) => b.name === '木星')!;
+
+  const earth = makeOrbitingBody(
+    {
+      name: '地球',
+      category: 'rocky',
+      mass: M_EARTH,
+      radius: R_EARTH,
+      temperature: 288,
+      luminosity: 0,
+      albedo: 0.306,
+      greenhouse: 0.38,
+      waterFraction: 0.71,
+      atmosphereDensity: 1.0,
+      auroraIntensity: 0.55,
+      impactHeat: 0,
+      rotationPeriod: DAY,
+      axialTilt: (23.44 * Math.PI) / 180,
+      color: '#1e6ec7',
+      secondaryColor: '#3f9656',
+      atmosphereColor: '#60b8ff',
+    },
+    sun,
+    { semiMajorAU: 1.0, eccentricity: 0, inclinationDeg: 0, phaseDeg: 0 }
+  );
+
+  const mars = makeOrbitingBody(
+    {
+      name: '火星',
+      category: 'rocky',
+      mass: 6.4171e23,
+      radius: 3.3895e6,
+      temperature: 210,
+      luminosity: 0,
+      albedo: 0.25,
+      greenhouse: 0.05,
+      waterFraction: 0.02,
+      atmosphereDensity: 0.18,
+      impactHeat: 0,
+      rotationPeriod: 24.62 * HOUR,
+      axialTilt: (25.19 * Math.PI) / 180,
+      color: '#c75a36',
+      secondaryColor: '#8d361d',
+      atmosphereColor: '#e08963',
+    },
+    sun,
+    { semiMajorAU: 1.524, eccentricity: 0.015, inclinationDeg: 0, phaseDeg: 44.3 }
+  );
+
+  const craft = makeOrbitingBody(
+    {
+      name: '天问星际探测器',
+      category: 'spacecraft',
+      mass: 32500,
+      radius: 14,
+      temperature: 290,
+      luminosity: 0,
+      albedo: 0.48,
+      greenhouse: 0,
+      waterFraction: 0,
+      atmosphereDensity: 0,
+      impactHeat: 0,
+      rotationPeriod: 0,
+      axialTilt: 0,
+      color: '#dce8f5',
+      secondaryColor: '#f5b041',
+      atmosphereColor: '#5ce1ff',
+      propulsion: {
+        archetype: 'chemical',
+        dryMassKg: 4500,
+        fuelMassKg: 28000,
+        maxFuelMassKg: 28000,
+        ispSec: 420,
+        maxThrustN: 240000,
+        throttle: 0,
+        thrustDirWorld: { x: 1, y: 0, z: 0 },
+        totalDvUsed: 0,
+        manualAxis: null,
+      },
+    },
+    earth,
+    { semiMajorAU: (R_EARTH + 4.0e6) / AU, eccentricity: 0, inclinationDeg: 0, phaseDeg: 20 }
+  );
+
+  return centerMomentum([sun, mercury, venus, earth, mars, jupiter, craft]);
+}
+
+function createJupiterSlingshotMission(): CelestialBody[] {
+  const base = createSolarSystem();
+  const sun = base.find((b) => b.name === '太阳')!;
+  const earth = base.find((b) => b.name === '地球')!;
+  const mars = base.find((b) => b.name === '火星')!;
+  const saturn = base.find((b) => b.name === '土星')!;
+
+  const jupiter = makeOrbitingBody(
+    {
+      name: '木星',
+      category: 'gas_giant',
+      mass: M_JUPITER,
+      radius: R_JUPITER,
+      temperature: 165,
+      luminosity: 0,
+      albedo: 0.52,
+      greenhouse: 0.2,
+      waterFraction: 0,
+      atmosphereDensity: 1.5,
+      jupiterTorus: true,
+      impactHeat: 0,
+      rotationPeriod: 9.93 * HOUR,
+      axialTilt: (3.13 * Math.PI) / 180,
+      color: '#d8a675',
+      secondaryColor: '#a35b3a',
+      atmosphereColor: '#e8c49a',
+    },
+    sun,
+    { semiMajorAU: 5.203, eccentricity: 0, inclinationDeg: 0, phaseDeg: 0 }
+  );
+
+  // Back-propagate from a clean trailing-side Jupiter periapsis flyby (6.2 R_J) by -14 days
+  // so that advancing forward guarantees a dramatic hyperbolic slingshot + large heliocentric Δv gain!
+  const rp = 6.2 * R_JUPITER;
+  const vInf = 10400;
+  const vPe = Math.sqrt(vInf * vInf + (2 * G * M_JUPITER) / rp);
+
+  let sx = sun.position.x,
+    sy = sun.position.y,
+    sz = sun.position.z;
+  let svx = sun.velocity.x,
+    svy = sun.velocity.y,
+    svz = sun.velocity.z;
+  let jx = jupiter.position.x,
+    jy = jupiter.position.y,
+    jz = jupiter.position.z;
+  let jvx = jupiter.velocity.x,
+    jvy = jupiter.velocity.y,
+    jvz = jupiter.velocity.z;
+
+  // Periapsis placed slightly Sunward-trailing (-X, -Z) moving toward (+X, +Z) to maximize slingshot kick
+  let cx = jx - rp * 0.34,
+    cy = jy,
+    cz = jz - rp * 0.94;
+  let cvx = jvx + vPe * 0.94,
+    cvy = jvy,
+    cvz = jvz - vPe * 0.34;
+
+  const backSteps = 320;
+  const dtBack = -(14 * DAY) / backSteps;
+  for (let i = 0; i < backSteps; i++) {
+    const accel = (px: number, py: number, pz: number) => {
+      const dxS = sx - px,
+        dyS = sy - py,
+        dzS = sz - pz;
+      const dS = Math.hypot(dxS, dyS, dzS);
+      const fS = (G * sun.mass) / (dS * dS * dS);
+      const dxJ = jx - px,
+        dyJ = jy - py,
+        dzJ = jz - pz;
+      const dJ = Math.hypot(dxJ, dyJ, dzJ);
+      const fJ = (G * jupiter.mass) / (dJ * dJ * dJ);
+      return [dxS * fS + dxJ * fJ, dyS * fS + dyJ * fJ, dzS * fS + dzJ * fJ];
+    };
+    const [ax0, ay0, az0] = accel(cx, cy, cz);
+    const half = 0.5 * dtBack;
+    cvx += ax0 * half;
+    cvy += ay0 * half;
+    cvz += az0 * half;
+    cx += cvx * dtBack;
+    cy += cvy * dtBack;
+    cz += cvz * dtBack;
+
+    // Step Sun & Jupiter backward
+    const dxSJ = jx - sx,
+      dySJ = jy - sy,
+      dzSJ = jz - sz;
+    const dSJ = Math.hypot(dxSJ, dySJ, dzSJ);
+    const inv3 = G / (dSJ * dSJ * dSJ);
+    const jAx = -dxSJ * inv3 * sun.mass,
+      jAy = -dySJ * inv3 * sun.mass,
+      jAz = -dzSJ * inv3 * sun.mass;
+    const sAx = dxSJ * inv3 * jupiter.mass,
+      sAy = dySJ * inv3 * jupiter.mass,
+      sAz = dzSJ * inv3 * jupiter.mass;
+    jvx += jAx * dtBack;
+    jvy += jAy * dtBack;
+    jvz += jAz * dtBack;
+    jx += jvx * dtBack;
+    jy += jvy * dtBack;
+    jz += jvz * dtBack;
+    svx += sAx * dtBack;
+    svy += sAy * dtBack;
+    svz += sAz * dtBack;
+    sx += svx * dtBack;
+    sy += svy * dtBack;
+    sz += svz * dtBack;
+
+    const [ax1, ay1, az1] = accel(cx, cy, cz);
+    cvx += ax1 * half;
+    cvy += ay1 * half;
+    cvz += az1 * half;
+  }
+
+  // Transform back so Jupiter/Sun are at t=0 epoch while craft starts at its relative inbound state
+  const relPos = { x: cx - jx, y: cy - jy, z: cz - jz };
+  const relVel = { x: cvx - jvx, y: cvy - jvy, z: cvz - jvz };
+
+  const craft: CelestialBody = {
+    id: nextBodyId('spacecraft'),
+    name: '旅行者深空探针',
+    category: 'spacecraft',
+    mass: 3000,
+    radius: 10,
+    position: {
+      x: jupiter.position.x + relPos.x,
+      y: jupiter.position.y + relPos.y,
+      z: jupiter.position.z + relPos.z,
+    },
+    velocity: {
+      x: jupiter.velocity.x + relVel.x,
+      y: jupiter.velocity.y + relVel.y,
+      z: jupiter.velocity.z + relVel.z,
+    },
+    acceleration: { x: 0, y: 0, z: 0 },
+    temperature: 290,
+    luminosity: 0,
+    albedo: 0.52,
+    greenhouse: 0,
+    waterFraction: 0,
+    atmosphereDensity: 0,
+    impactHeat: 0,
+    rotationPeriod: 0,
+    rotationAngle: 0,
+    axialTilt: 0,
+    color: '#9ecbff',
+    secondaryColor: '#f7ca59',
+    atmosphereColor: '#56f0ff',
+    seed: 77.7,
+    trail: [],
+    parentId: jupiter.id,
+    alive: true,
+    propulsion: {
+      archetype: 'ion',
+      dryMassKg: 1200,
+      fuelMassKg: 1800,
+      maxFuelMassKg: 1800,
+      ispSec: 3200,
+      maxThrustN: 18000,
+      throttle: 0,
+      thrustDirWorld: { x: 1, y: 0, z: 0 },
+      totalDvUsed: 0,
+      manualAxis: null,
+    },
+  };
+  craft.trail = [{ ...craft.position }];
+
+  return centerMomentum([sun, earth, mars, jupiter, saturn, craft]);
+}
+
 export const SCENARIOS: ScenarioDefinition[] = [
   {
     id: 'solar_system',
@@ -2174,6 +2549,69 @@ export const SCENARIOS: ScenarioDefinition[] = [
     defaultFocusBodyName: '地球',
     defaultCameraAngles: { azimuthDeg: 18, elevationDeg: 14 },
     createBodies: createLiveEarthTheater,
+  },
+  {
+    id: 'apollo_lunar',
+    name: '🚀 阿波罗地月转移 · 8字自由返回',
+    description:
+      '真实地月比例下从 1,600 km 近地停泊轨道出发！支持「地月共转参考系」查看经典阿波罗 8 字自由返回轨迹、一键生成地月转移 (TLI) 机动节点，并自动精确点火完成绕月捕获。',
+    defaultTimeScale: 60,
+    defaultCameraDistanceAU: 0.0046,
+    defaultFocusBodyName: '地球',
+    defaultCameraAngles: { azimuthDeg: 15, elevationDeg: 58 },
+    defaultScaleMode: 'real',
+    defaultTargetBodyName: '月球',
+    defaultReferenceFrame: 'inertial',
+    missionConfig: {
+      id: 'apollo_lunar',
+      title: '阿波罗地月转移与自由返回',
+      spacecraftName: '阿波罗指令舱',
+      targetBodyName: '月球',
+      dvBudgetTarget: 4100,
+    },
+    createBodies: createApolloLunarMission,
+  },
+  {
+    id: 'mars_hohmann',
+    name: '🔴 地球→火星霍曼转移窗口',
+    description:
+      '地球与火星恰好对齐于 44.3° 理想霍曼发射窗口。一键规划双曲线逃逸与日心霍曼转移椭圆，实时查看相位角与火星 SOI 最近交会点 (CA)。',
+    defaultTimeScale: 120,
+    defaultCameraDistanceAU: 2.3,
+    defaultFocusBodyName: '太阳',
+    defaultCameraAngles: { azimuthDeg: 25, elevationDeg: 62 },
+    defaultScaleMode: 'playable',
+    defaultTargetBodyName: '火星',
+    defaultReferenceFrame: 'inertial',
+    missionConfig: {
+      id: 'mars_hohmann',
+      title: '地球→火星霍曼转移窗口',
+      spacecraftName: '天问星际探测器',
+      targetBodyName: '火星',
+      dvBudgetTarget: 5800,
+    },
+    createBodies: createMarsHohmannMission,
+  },
+  {
+    id: 'jupiter_slingshot',
+    name: '🪐 木星引力弹弓深空加速',
+    description:
+      '搭载高比冲离子推进器的旅行者探针正在高速切入木星尾随侧引力场。拖拽机动节点或按键微调近木点高度，亲眼见证引力弹弓将日心逃逸速度陡增数 km/s！',
+    defaultTimeScale: 43200,
+    defaultCameraDistanceAU: 0.9,
+    defaultFocusBodyName: '木星',
+    defaultCameraAngles: { azimuthDeg: 35, elevationDeg: 58 },
+    defaultScaleMode: 'playable',
+    defaultTargetBodyName: '木星',
+    defaultReferenceFrame: 'inertial',
+    missionConfig: {
+      id: 'jupiter_slingshot',
+      title: '木星引力弹弓深空加速',
+      spacecraftName: '旅行者深空探针',
+      targetBodyName: '木星',
+      dvBudgetTarget: 800,
+    },
+    createBodies: createJupiterSlingshotMission,
   },
   {
     id: 'earth_aurora',

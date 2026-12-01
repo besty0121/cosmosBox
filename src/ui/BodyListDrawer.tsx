@@ -12,7 +12,11 @@ export function BodyListDrawer() {
 
   if (!open) return null;
 
-  const sorted = [...bodies].sort((a, b) => b.mass - a.mass);
+  const sorted = [...bodies].sort((a, b) => {
+    if (a.category === 'spacecraft' && b.category !== 'spacecraft') return -1;
+    if (b.category === 'spacecraft' && a.category !== 'spacecraft') return 1;
+    return b.mass - a.mass;
+  });
 
   return (
     <div className="glass-panel body-drawer">
@@ -73,7 +77,9 @@ export function BodyListDrawer() {
                     {b.name}
                   </div>
                   <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
-                    {formatMass(b.mass)}
+                    {b.category === 'spacecraft'
+                      ? `🚀 航天器 · ${(b.speed / 1000).toFixed(2)} km/s`
+                      : formatMass(b.mass)}
                   </div>
                 </div>
               </div>

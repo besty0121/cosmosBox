@@ -4,19 +4,32 @@ import {
   CmeWave,
   CollisionEvent,
   GravitationalWaveSource,
+  ManeuverNode,
+  MissionConfig,
+  MissionState,
   SimStepEvents,
   SpawnTemplate,
   SupernovaEvent,
   TidalStreamLink,
   Vec3,
 } from '../types/cosmos';
-import { AU, DAY, M_SUN, schwarzschildRadius } from './constants';
+import { AU, DAY, G, M_SUN, schwarzschildRadius } from './constants';
 import { DebrisSystem } from './debrisSystem';
 import { GalaxySystem } from './galaxySystem';
 import { computeAccelerations, findDominantBody, verletSubStep } from './integrator';
+import {
+  computeOrbitalBasis,
+  computeOrbitalElements,
+  computeRemainingDv,
+  computeSoiMap,
+  findSpacecraftPrimary,
+  G0_ACCEL,
+  maneuverDeltaVToWorld,
+  manualAxisToWorld,
+} from './orbitalMechanics';
 import { getSpectralClass, stepStellarEvolution, triggerSupernova } from './stellar';
 import { computeDensity, stepThermodynamics } from './thermodynamics';
-import { cloneVec3, distVec3, lenVec3 } from './vec3';
+import { cloneVec3, distVec3, lenVec3, normalizeVec3, subVec3 } from './vec3';
 
 const MAX_TRAIL_POINTS = 360;
 const MAX_SUBSTEPS_PER_FRAME = 180;
@@ -37,6 +50,15 @@ export class SimulationEngine {
   public recentCollisions: CollisionEvent[] = [];
   public cmeWaves: CmeWave[] = [];
   public tidalStreams: TidalStreamLink[] = [];
+  public maneuverNodes: ManeuverNode[] = [];
+  public activeMission: MissionState | null = null;
+  public soiWarp: {
+    spacecraftId: string;
+    targetId: string;
+    mode: 'to_soi' | 'through_flyby';
+    startedAtSimTime: number;
+    minDistSeen: number;
+  } | null = null;
   public gwSource: GravitationalWaveSource = {
     active: false,
     center: { x: 0, y: 0, z: 0 },
@@ -58,6 +80,9 @@ export class SimulationEngine {
     this.recentCollisions = [];
     this.cmeWaves = [];
     this.tidalStreams = [];
+    this.maneuverNodes = [];
+    this.activeMission = null;
+    this.soiWarp = null;
     this.trailAccumulator = 0;
     this.lastMinTau = computeAccelerations(this.bodies);
     // Compute initial equilibrium temperatures & habitability immediately
@@ -114,6 +139,15 @@ export class SimulationEngine {
       wormholeLength: template.wormholeLength,
       wormholeDestination: template.wormholeDestination,
       seed: Math.random() * 1000,
+      propulsion: template.propulsion
+        ? {
+            ...template.propulsion,
+            throttle: 0,
+            thrustDirWorld: { x: 1, y: 0, z: 0 },
+            totalDvUsed: 0,
+            manualAxis: null,
+          }
+        : undefined,
       trail: [cloneVec3(position)],
       alive: true,
     };
@@ -297,12 +331,22 @@ export class SimulationEngine {
     }
 
     const clampedReal = Math.min(dtRealSeconds, 0.05);
+    this.adjustWarpBeforeStep(clampedReal);
     const totalSimDt = clampedReal * this.timeScale;
     if (totalSimDt <= 0) return events;
 
-    const maxSafeDt = Number.isFinite(this.lastMinTau)
-      ? Math.max(60, this.lastMinTau * 0.045)
+    const hasSpacecraft = this.bodies.some((b) => b.alive && b.category === 'spacecraft');
+    const isActivelyBurning =
+      hasSpacecraft &&
+      (this.bodies.some((b) => b.alive && b.propulsion && (b.propulsion.manualAxis !== null || b.propulsion.throttle > 0.01)) ||
+        this.maneuverNodes.some((n) => n.state === 'burning'));
+
+    let maxSafeDt = Number.isFinite(this.lastMinTau)
+      ? Math.max(hasSpacecraft ? 4 : 60, this.lastMinTau * (hasSpacecraft ? 0.03 : 0.045))
       : totalSimDt;
+    if (isActivelyBurning) {
+      maxSafeDt = Math.min(maxSafeDt, Math.max(2.0, totalSimDt / 12));
+    }
 
     const subSteps = Math.max(
       1,
@@ -311,6 +355,10 @@ export class SimulationEngine {
     const subDt = totalSimDt / subSteps;
 
     for (let s = 0; s < subSteps; s++) {
+      const subTime = this.simTime + s * subDt;
+      if (hasSpacecraft) {
+        this.stepSpacecraftPropulsion(subDt, subTime);
+      }
       this.lastMinTau = verletSubStep(
         this.bodies,
         this.debris,
@@ -379,10 +427,388 @@ export class SimulationEngine {
       }
     }
 
-    // Update active compact-binary gravitational wave emitter for SpacetimeGrid
+    // Update active compact-binary gravitational wave emitter & mission objectives
     this.updateGravitationalWaveSource();
+    this.updateMissionProgress();
 
     return events;
+  }
+
+  public initMission(config: MissionConfig): void {
+    const craft = this.bodies.find((b) => b.alive && b.name === config.spacecraftName) ?? null;
+    const star =
+      this.bodies
+        .filter((b) => b.alive && b.category === 'star')
+        .sort((a, b) => b.mass - a.mass)[0] ?? null;
+    const initialHelioSpeedMS =
+      craft && star ? lenVec3(subVec3(craft.velocity, star.velocity)) : undefined;
+
+    let steps = [
+      { id: 'plan', label: '规划或校准转移轨道节点', completed: false },
+      { id: 'tli', label: '点火进入转移轨道', completed: false },
+      { id: 'soi', label: `抵达${config.targetBodyName}引力影响球 (SOI)`, completed: false },
+      { id: 'capture', label: `完成${config.targetBodyName}捕获入轨`, completed: false },
+    ];
+    if (config.id === 'mars_hohmann') {
+      steps = [
+        { id: 'plan', label: '生成或调整地球→火星转移节点', completed: false },
+        { id: 'escape', label: '逃逸地球进入日心霍曼转移轨道', completed: false },
+        { id: 'soi', label: '抵达火星引力影响球 (SOI)', completed: false },
+        { id: 'capture', label: '近火点减速完成绕火捕获', completed: false },
+      ];
+    } else if (config.id === 'jupiter_slingshot') {
+      steps = [
+        { id: 'plan', label: '设定中途修正节点或手动调姿', completed: false },
+        { id: 'soi', label: '飞入木星引力影响球 (SOI)', completed: false },
+        { id: 'boost', label: '借力甩出实现日心速度激增 (≥ +2.2 km/s)', completed: false },
+      ];
+    }
+
+    this.activeMission = {
+      missionId: config.id,
+      title: config.title,
+      spacecraftName: config.spacecraftName,
+      targetBodyName: config.targetBodyName,
+      dvBudgetTarget: config.dvBudgetTarget,
+      initialHelioSpeedMS,
+      steps,
+      completed: false,
+      crashed: false,
+      efficiencyGrade: null,
+    };
+  }
+
+  public startSoiWarp(
+    spacecraftId: string,
+    targetId: string,
+    mode: 'to_soi' | 'through_flyby' = 'to_soi'
+  ): void {
+    const craft = this.getBody(spacecraftId);
+    const target = this.getBody(targetId);
+    const initialDist = craft && target ? distVec3(craft.position, target.position) : Infinity;
+    this.soiWarp = {
+      spacecraftId,
+      targetId,
+      mode,
+      startedAtSimTime: this.simTime,
+      minDistSeen: initialDist,
+    };
+    this.paused = false;
+  }
+
+  public cancelSoiWarp(): void {
+    this.soiWarp = null;
+  }
+
+  private adjustWarpBeforeStep(clampedReal: number): void {
+    let hasActiveAutoNode = false;
+    for (const node of this.maneuverNodes) {
+      if (node.state === 'done' || !node.autoExecute) continue;
+      hasActiveAutoNode = true;
+      this.soiWarp = null;
+      const craft = this.getBody(node.spacecraftId);
+      if (!craft || !craft.propulsion) {
+        node.state = 'done';
+        node.autoExecute = false;
+        continue;
+      }
+
+      const burnStart = node.execSimTime - node.burnDurationSec * 0.5;
+      const timeToStart = burnStart - this.simTime;
+      const burnScale = Math.max(1, Math.min(95, node.burnDurationSec / 2.4));
+
+      if (timeToStart <= 0) {
+        if (node.state !== 'burning') {
+          node.state = 'burning';
+          const primary = findSpacecraftPrimary(craft, this.bodies);
+          const relPos = primary ? subVec3(craft.position, primary.position) : craft.position;
+          const relVel = primary ? subVec3(craft.velocity, primary.velocity) : craft.velocity;
+          node.burnDirWorld = normalizeVec3(
+            maneuverDeltaVToWorld(relPos, relVel, node.prograde, node.normal, node.radial)
+          );
+          this.timeScale = burnScale;
+        } else {
+          this.timeScale = Math.min(this.timeScale, burnScale);
+        }
+        break;
+      }
+
+      if (node.state === 'warping') {
+        const idealScale = Math.max(
+          burnScale,
+          Math.min(2592000, timeToStart / Math.max(clampedReal * 8, 0.35))
+        );
+        this.timeScale = idealScale;
+        break;
+      }
+    }
+
+    if (hasActiveAutoNode || !this.soiWarp) return;
+
+    const craft = this.getBody(this.soiWarp.spacecraftId);
+    const target = this.getBody(this.soiWarp.targetId);
+    if (!craft || !target || !craft.alive || !target.alive) {
+      this.soiWarp = null;
+      return;
+    }
+
+    const dx = craft.position.x - target.position.x;
+    const dy = craft.position.y - target.position.y;
+    const dz = craft.position.z - target.position.z;
+    const d = Math.hypot(dx, dy, dz);
+    this.soiWarp.minDistSeen = Math.min(this.soiWarp.minDistSeen, d);
+
+    const rvx = craft.velocity.x - target.velocity.x;
+    const rvy = craft.velocity.y - target.velocity.y;
+    const rvz = craft.velocity.z - target.velocity.z;
+    const vClose = -(dx * rvx + dy * rvy + dz * rvz) / Math.max(d, 1);
+
+    const soiMap = computeSoiMap(this.bodies);
+    const targetSoi = soiMap.get(target.id) ?? 6.6e7;
+    const elapsed = this.simTime - this.soiWarp.startedAtSimTime;
+
+    const gravitySafeMax = Number.isFinite(this.lastMinTau)
+      ? Math.max(120, this.lastMinTau * 18)
+      : 2592000;
+
+    if (this.soiWarp.mode === 'through_flyby') {
+      if (
+        this.activeMission?.completed ||
+        elapsed > 120 * DAY ||
+        (vClose < -2500 && d > targetSoi * 1.4 && elapsed > 2 * DAY)
+      ) {
+        this.soiWarp = null;
+        this.timeScale = Math.min(this.timeScale, 1800);
+        return;
+      }
+      const flybyScale =
+        d > targetSoi
+          ? Math.max(43200, Math.min(259200, d / 3.5e5))
+          : Math.max(3600, Math.min(43200, d / 1.5e5));
+      this.timeScale = Math.min(flybyScale, gravitySafeMax);
+      return;
+    }
+
+    // 'to_soi' mode: arrive cleanly inside Moon/Mars SOI ready for capture burn
+    if (d <= targetSoi * 0.8) {
+      this.soiWarp = null;
+      this.timeScale = Math.min(this.timeScale, 120);
+      return;
+    }
+    if (
+      elapsed > 365 * DAY ||
+      (elapsed > 2 * DAY && d > this.soiWarp.minDistSeen * 1.3 && d > targetSoi * 1.5 && vClose < -180)
+    ) {
+      this.soiWarp = null;
+      this.timeScale = Math.min(this.timeScale, 60);
+      return;
+    }
+
+    const distToSoi = Math.max(0, d - targetSoi * 0.78);
+    const etaSec = distToSoi / Math.max(vClose, 400);
+    const desiredScale = Math.max(120, Math.min(2592000, etaSec / 3.2));
+    this.timeScale = Math.min(desiredScale, gravitySafeMax);
+  }
+
+  private stepSpacecraftPropulsion(subDt: number, currentSimTime: number): void {
+    if (this.maneuverNodes.length > 0) {
+      this.maneuverNodes = this.maneuverNodes.filter(
+        (n) => !(n.state === 'planned' && !n.autoExecute && n.execSimTime < currentSimTime - 4)
+      );
+    }
+    const soiMap = computeSoiMap(this.bodies);
+    for (const b of this.bodies) {
+      if (!b.alive || b.category !== 'spacecraft' || !b.propulsion) continue;
+      const prop = b.propulsion;
+      prop.throttle = 0;
+
+      const primary = findSpacecraftPrimary(b, this.bodies, soiMap);
+      const relPos = primary ? subVec3(b.position, primary.position) : b.position;
+      const relVel = primary ? subVec3(b.velocity, primary.velocity) : b.velocity;
+      const remFuelDv = computeRemainingDv(prop);
+
+      const activeNode = this.maneuverNodes.find(
+        (n) => n.spacecraftId === b.id && n.autoExecute && n.state !== 'done'
+      );
+
+      let burnedThisStep = false;
+      if (activeNode) {
+        const burnStart = activeNode.execSimTime - activeNode.burnDurationSec * 0.5;
+        if (currentSimTime >= burnStart - 0.1) {
+          activeNode.state = 'burning';
+          if (prop.fuelMassKg <= 0.01 || activeNode.remainingDv <= 0.05 || remFuelDv <= 0.01) {
+            activeNode.state = 'done';
+            activeNode.remainingDv = 0;
+            activeNode.autoExecute = false;
+            this.timeScale = Math.min(this.timeScale, 60);
+          } else {
+            const totalM = Math.max(1, prop.dryMassKg + prop.fuelMassKg);
+            const maxAccel = prop.maxThrustN / totalM;
+            const dvStep = Math.min(activeNode.remainingDv, maxAccel * subDt, remFuelDv);
+
+            let dir: Vec3;
+            if (Math.abs(activeNode.normal) < 1 && Math.abs(activeNode.radial) < 1) {
+              const basis = computeOrbitalBasis(relPos, relVel);
+              dir =
+                activeNode.prograde >= 0
+                  ? basis.prograde
+                  : { x: -basis.prograde.x, y: -basis.prograde.y, z: -basis.prograde.z };
+            } else {
+              if (!activeNode.burnDirWorld) {
+                activeNode.burnDirWorld = normalizeVec3(
+                  maneuverDeltaVToWorld(
+                    relPos,
+                    relVel,
+                    activeNode.prograde,
+                    activeNode.normal,
+                    activeNode.radial
+                  )
+                );
+              }
+              dir = activeNode.burnDirWorld;
+            }
+
+            b.velocity.x += dir.x * dvStep;
+            b.velocity.y += dir.y * dvStep;
+            b.velocity.z += dir.z * dvStep;
+
+            const dm = totalM * (1 - Math.exp(-dvStep / Math.max(1, G0_ACCEL * prop.ispSec)));
+            prop.fuelMassKg = Math.max(0, prop.fuelMassKg - dm);
+            b.mass = prop.dryMassKg + prop.fuelMassKg;
+            prop.totalDvUsed += dvStep;
+            prop.throttle = 1.0;
+            prop.thrustDirWorld = cloneVec3(dir);
+            activeNode.remainingDv = Math.max(0, activeNode.remainingDv - dvStep);
+            burnedThisStep = true;
+
+            if (activeNode.remainingDv <= 0.05 || prop.fuelMassKg <= 0.01) {
+              activeNode.state = 'done';
+              activeNode.remainingDv = 0;
+              activeNode.autoExecute = false;
+              this.timeScale = Math.min(this.timeScale, 60);
+            }
+          }
+        }
+      }
+
+      if (!burnedThisStep && prop.manualAxis && remFuelDv > 0.01 && prop.fuelMassKg > 0.01) {
+        const dir = manualAxisToWorld(relPos, relVel, prop.manualAxis);
+        const totalM = Math.max(1, prop.dryMassKg + prop.fuelMassKg);
+        const throttleFrac = 0.65;
+        const maxAccel = (prop.maxThrustN * throttleFrac) / totalM;
+        const dvStep = Math.min(remFuelDv, maxAccel * subDt);
+
+        b.velocity.x += dir.x * dvStep;
+        b.velocity.y += dir.y * dvStep;
+        b.velocity.z += dir.z * dvStep;
+
+        const dm = totalM * (1 - Math.exp(-dvStep / Math.max(1, G0_ACCEL * prop.ispSec)));
+        prop.fuelMassKg = Math.max(0, prop.fuelMassKg - dm);
+        b.mass = prop.dryMassKg + prop.fuelMassKg;
+        prop.totalDvUsed += dvStep;
+        prop.throttle = throttleFrac;
+        prop.thrustDirWorld = cloneVec3(dir);
+      }
+    }
+  }
+
+  public updateMissionProgress(): void {
+    const m = this.activeMission;
+    if (!m || m.crashed) return;
+    const craft = this.bodies.find((b) => b.alive && b.name === m.spacecraftName) ?? null;
+    if (!craft || !craft.propulsion) {
+      m.crashed = true;
+      return;
+    }
+
+    const soiMap = computeSoiMap(this.bodies);
+    const primary = findSpacecraftPrimary(craft, this.bodies, soiMap);
+    const target = this.bodies.find((b) => b.alive && b.name === m.targetBodyName) ?? null;
+    const elems = primary ? computeOrbitalElements(craft, primary, this.bodies, soiMap) : null;
+    const hasPlannedNode = this.maneuverNodes.some((n) => n.spacecraftId === craft.id);
+
+    const mark = (id: string, cond: boolean) => {
+      const s = m.steps.find((st) => st.id === id);
+      if (s && cond) s.completed = true;
+    };
+
+    if (m.missionId === 'apollo_lunar') {
+      mark('plan', hasPlannedNode || craft.propulsion.totalDvUsed >= 50);
+      mark(
+        'tli',
+        Boolean(
+          (primary?.name.includes('地球') &&
+            elems &&
+            (elems.isEscaping || (elems.apoapsisAltM ?? 0) > 2.9e8)) ||
+            (target && primary?.id === target.id)
+        )
+      );
+      mark(
+        'soi',
+        Boolean(
+          target &&
+            (primary?.id === target.id ||
+              distVec3(craft.position, target.position) < (soiMap.get(target.id) ?? 6.6e7))
+        )
+      );
+      mark(
+        'capture',
+        Boolean(target && primary?.id === target.id && elems && !elems.isEscaping && elems.eccentricity < 0.98)
+      );
+    } else if (m.missionId === 'mars_hohmann') {
+      mark('plan', hasPlannedNode || craft.propulsion.totalDvUsed >= 100);
+      mark(
+        'escape',
+        Boolean(
+          (primary?.name.includes('地球') && elems && elems.isEscaping) ||
+            (primary?.category === 'star' &&
+              elems &&
+              !elems.isEscaping &&
+              (elems.apoapsisAltM ?? 0) > 1.32 * AU) ||
+            (target && primary?.id === target.id)
+        )
+      );
+      mark(
+        'soi',
+        Boolean(
+          target &&
+            (primary?.id === target.id ||
+              distVec3(craft.position, target.position) < (soiMap.get(target.id) ?? 5.7e8))
+        )
+      );
+      mark(
+        'capture',
+        Boolean(target && primary?.id === target.id && elems && !elems.isEscaping && elems.eccentricity < 0.98)
+      );
+    } else if (m.missionId === 'jupiter_slingshot') {
+      const inJupSoi = Boolean(
+        target &&
+          (primary?.id === target.id ||
+            distVec3(craft.position, target.position) < (soiMap.get(target.id) ?? 4.8e10))
+      );
+      mark('plan', hasPlannedNode || craft.propulsion.totalDvUsed >= 5 || inJupSoi);
+      mark('soi', inJupSoi);
+      const star =
+        this.bodies
+          .filter((b) => b.alive && b.category === 'star')
+          .sort((a, b) => b.mass - a.mass)[0] ?? null;
+      const helioSpeed = star ? lenVec3(subVec3(craft.velocity, star.velocity)) : 0;
+      const soiDone = m.steps.find((st) => st.id === 'soi')?.completed ?? false;
+      mark(
+        'boost',
+        Boolean(
+          soiDone &&
+            m.initialHelioSpeedMS !== undefined &&
+            helioSpeed - m.initialHelioSpeedMS >= 2200
+        )
+      );
+    }
+
+    if (!m.completed && m.steps.every((st) => st.completed)) {
+      m.completed = true;
+      const ratio = craft.propulsion.totalDvUsed / Math.max(1, m.dvBudgetTarget);
+      m.efficiencyGrade = ratio <= 1.08 ? 'S' : ratio <= 1.25 ? 'A' : ratio <= 1.5 ? 'B' : 'C';
+    }
   }
 
   public updateGravitationalWaveSource(): void {
@@ -694,6 +1120,12 @@ export class SimulationEngine {
           distanceToPrimaryAU: distAU,
           primaryName: dominant ? dominant.name : null,
           color: b.color,
+          propulsion: b.propulsion
+            ? {
+                ...b.propulsion,
+                thrustDirWorld: cloneVec3(b.propulsion.thrustDirWorld),
+              }
+            : undefined,
         };
       });
   }

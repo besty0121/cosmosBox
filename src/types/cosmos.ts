@@ -13,7 +13,165 @@ export type BodyCategory =
   | 'asteroid'
   | 'comet'
   | 'black_hole'
-  | 'neutron_star';
+  | 'neutron_star'
+  | 'spacecraft';
+
+export type SpacecraftArchetype = 'chemical' | 'ion' | 'heavy';
+
+export type ManualThrustAxis =
+  | 'prograde'
+  | 'retrograde'
+  | 'normal'
+  | 'antinormal'
+  | 'radial_out'
+  | 'radial_in';
+
+export type ReferenceFrameMode = 'inertial' | 'rotating';
+
+export interface SpacecraftPropulsion {
+  archetype: SpacecraftArchetype;
+  dryMassKg: number;
+  fuelMassKg: number;
+  maxFuelMassKg: number;
+  ispSec: number;
+  maxThrustN: number;
+  throttle: number;
+  thrustDirWorld: Vec3;
+  totalDvUsed: number;
+  manualAxis: ManualThrustAxis | null;
+}
+
+export interface ManeuverNode {
+  id: string;
+  spacecraftId: string;
+  execSimTime: number;
+  prograde: number;
+  normal: number;
+  radial: number;
+  totalDv: number;
+  burnDurationSec: number;
+  autoExecute: boolean;
+  state: 'planned' | 'warping' | 'burning' | 'done';
+  remainingDv: number;
+  burnDirWorld?: Vec3;
+}
+
+export interface OrbitalElements {
+  primaryId: string;
+  primaryName: string;
+  primaryMass: number;
+  primaryRadius: number;
+  soiRadius: number;
+  altitudeM: number;
+  relSpeedMS: number;
+  semiMajorAxisM: number;
+  eccentricity: number;
+  inclinationDeg: number;
+  periapsisAltM: number;
+  apoapsisAltM: number | null;
+  orbitalPeriodSec: number | null;
+  isEscaping: boolean;
+}
+
+export interface OrbitMarkerScreen {
+  id: string;
+  kind: 'pe' | 'ap' | 'ca' | 'node' | 'soi';
+  label: string;
+  detail: string;
+  x: number;
+  y: number;
+  color: string;
+}
+
+export interface ClosestApproachInfo {
+  pos: Vec3;
+  targetPos: Vec3;
+  targetName: string;
+  distanceM: number;
+  altitudeM: number;
+  etaSec: number;
+  entersSoi: boolean;
+}
+
+export interface TrajectoryForecast {
+  spacecraftId: string;
+  primaryId: string;
+  targetId: string | null;
+  refFrame: ReferenceFrameMode;
+  anchorBodyId?: string | null;
+  anchorPosAtForecast?: Vec3 | null;
+  currentPath: Vec3[];
+  maneuverPath: Vec3[];
+  soiEncounterPath: Vec3[];
+  pePoint: { pos: Vec3; altM: number; etaSec: number; bodyName: string } | null;
+  apPoint: { pos: Vec3; altM: number; etaSec: number; bodyName: string } | null;
+  nodeWorldPos: Vec3 | null;
+  closestApproach: ClosestApproachInfo | null;
+  phaseAngleDeg: number | null;
+  idealPhaseAngleDeg: number | null;
+  estimatedTransferDv: number | null;
+  transferWindowReady: boolean;
+  horizonSec: number;
+}
+
+export interface OrbitForecastSummary {
+  spacecraftId: string;
+  primaryId: string;
+  peAltM: number | null;
+  apAltM: number | null;
+  closestApproach: ClosestApproachInfo | null;
+  phaseAngleDeg: number | null;
+  idealPhaseAngleDeg: number | null;
+  estimatedTransferDv: number | null;
+  transferWindowReady: boolean;
+  hasManeuverPath: boolean;
+}
+
+export interface MissionStep {
+  id: string;
+  label: string;
+  completed: boolean;
+}
+
+export interface MissionConfig {
+  id: string;
+  title: string;
+  spacecraftName: string;
+  targetBodyName: string;
+  dvBudgetTarget: number;
+}
+
+export interface MissionState {
+  missionId: string;
+  title: string;
+  spacecraftName: string;
+  targetBodyName: string;
+  dvBudgetTarget: number;
+  initialHelioSpeedMS?: number;
+  steps: MissionStep[];
+  completed: boolean;
+  crashed: boolean;
+  efficiencyGrade: 'S' | 'A' | 'B' | 'C' | null;
+}
+
+export interface SpacecraftHudTelemetry {
+  spacecraftId: string;
+  name: string;
+  archetype: SpacecraftArchetype;
+  remainingDv: number;
+  maxDv: number;
+  fuelPct: number;
+  throttle: number;
+  totalDvUsed: number;
+  manualAxis: ManualThrustAxis | null;
+  elements: OrbitalElements | null;
+  navball: {
+    progradeLvlh: Vec3;
+    normalLvlh: Vec3;
+    maneuverLvlh: Vec3 | null;
+    thrustLvlh: Vec3;
+  } | null;
+}
 
 export type ScaleMode = 'playable' | 'real';
 
@@ -137,6 +295,8 @@ export interface CelestialBody {
   ringColor?: string;
   /** Procedural noise seed */
   seed: number;
+  /** Optional spacecraft propulsion state */
+  propulsion?: SpacecraftPropulsion;
 
   // Orbit trail (in SI meters)
   trail: Vec3[];
@@ -275,6 +435,10 @@ export interface SpawnTemplate {
   wormholeThroatScale?: number;
   wormholeLength?: number;
   wormholeDestination?: WormholeDestinationId;
+  propulsion?: Omit<
+    SpacecraftPropulsion,
+    'throttle' | 'thrustDirWorld' | 'totalDvUsed' | 'manualAxis'
+  >;
 }
 
 export interface ScenarioDefinition {
@@ -286,6 +450,10 @@ export interface ScenarioDefinition {
   defaultFocusBodyName?: string;
   defaultCameraAngles?: { azimuthDeg: number; elevationDeg: number };
   defaultShowGravityGrid?: boolean;
+  defaultScaleMode?: ScaleMode;
+  defaultTargetBodyName?: string;
+  defaultReferenceFrame?: ReferenceFrameMode;
+  missionConfig?: MissionConfig;
   autoLaunchCme?: boolean;
   createBodies: () => CelestialBody[];
   setupGalaxy?: (
@@ -357,6 +525,7 @@ export interface BodySnapshot {
   distanceToPrimaryAU: number | null;
   primaryName: string | null;
   color: string;
+  propulsion?: SpacecraftPropulsion;
 }
 
 export type DirectorEasing = 'cinematicSlow' | 'easeInOut' | 'smoothstep' | 'linear';

@@ -8,6 +8,11 @@ import {
   temperatureToHex,
 } from '../physics/constants';
 import { computeCircularOrbitVelocity, findDominantBody } from '../physics/integrator';
+import {
+  computeBurnDuration,
+  computeRemainingDv,
+  computeTransferReferenceNode,
+} from '../physics/orbitalMechanics';
 import { SimulationEngine } from '../physics/SimulationEngine';
 import { syncStarFromMass } from '../physics/stellar';
 import { stepThermodynamics } from '../physics/thermodynamics';
@@ -81,10 +86,17 @@ import {
   LiveEarthScreenMarker,
   LiveEarthTelemetry,
   LiveEarthVisualConfig,
+  ManeuverNode,
+  ManualThrustAxis,
+  MissionState,
   NebulaSpectrumMode,
+  OrbitForecastSummary,
+  OrbitMarkerScreen,
+  ReferenceFrameMode,
   ScaleMode,
   ScenarioDefinition,
   ScreenLabel,
+  SpacecraftHudTelemetry,
   SupernovaEvent,
   TidalDisruptionEvent,
   WormholeDestinationId,
@@ -149,6 +161,16 @@ interface CosmosState {
   earthWeatherProbe: EarthWeatherProbe | null;
   cupolaStationId: number | null;
   cupolaTelemetry: CupolaTelemetry | null;
+
+  // Spacecraft Orbital Mechanics, Maneuvers & Missions
+  spacecraftTargetId: string | null;
+  referenceFrameMode: ReferenceFrameMode;
+  maneuverNodes: ManeuverNode[];
+  spacecraftHud: SpacecraftHudTelemetry | null;
+  orbitForecastSummary: OrbitForecastSummary | null;
+  orbitMarkers: OrbitMarkerScreen[];
+  activeMission: MissionState | null;
+  soiWarpActive: boolean;
 
   bodies: BodySnapshot[];
   screenLabels: ScreenLabel[];
@@ -253,6 +275,29 @@ interface CosmosState {
   setLiveEarthMarkers: (markers: LiveEarthScreenMarker[]) => void;
   enterStationCupola: (noradId: number) => void;
   focusEarthSatellite: (noradId: number) => void;
+
+  // Spacecraft Orbital Mechanics & Maneuver Actions
+  setSpacecraftTarget: (targetId: string | null) => void;
+  setReferenceFrameMode: (mode: ReferenceFrameMode) => void;
+  createManeuverNode: (spacecraftId: string, timeOffsetSec?: number) => void;
+  updateManeuverNode: (
+    nodeId: string,
+    patch: Partial<Pick<ManeuverNode, 'execSimTime' | 'prograde' | 'normal' | 'radial'>>
+  ) => void;
+  removeManeuverNode: (nodeId: string) => void;
+  generateReferenceTransferNode: (spacecraftId: string) => void;
+  executeManeuverNodeAuto: (nodeId: string) => void;
+  warpSpacecraftToTargetSoi: (spacecraftId: string) => void;
+  focusSpacecraftCloseUp: () => void;
+  focusMissionOverview: () => void;
+  loadNextSpaceflightMission: () => void;
+  setSpacecraftManualThrust: (spacecraftId: string, axis: ManualThrustAxis | null) => void;
+  syncSpacecraftHud: (
+    hud: SpacecraftHudTelemetry | null,
+    summary: OrbitForecastSummary | null,
+    markers: OrbitMarkerScreen[],
+    mission: MissionState | null
+  ) => void;
 
   selectBody: (id: string | null) => void;
   focusBody: (id: string | null, zoomCloser?: boolean) => void;
@@ -420,6 +465,14 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
   earthWeatherProbe: null,
   cupolaStationId: null,
   cupolaTelemetry: null,
+  spacecraftTargetId: null,
+  referenceFrameMode: 'inertial',
+  maneuverNodes: [],
+  spacecraftHud: null,
+  orbitForecastSummary: null,
+  orbitMarkers: [],
+  activeMission: null,
+  soiWarpActive: false,
 
   bodies: [],
   screenLabels: [],
@@ -472,6 +525,9 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
       );
     }
 
+    const nextScaleMode = scenario.defaultScaleMode ?? 'playable';
+    sceneManager.scaleMode = nextScaleMode;
+
     sceneManager.frameScenario(
       scenario.defaultCameraDistanceAU,
       scenario.defaultFocusBodyName,
@@ -480,6 +536,25 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
     sceneManager.setSpawnMode(false, null, get().launchMode);
     const enableGrid = Boolean(scenario.defaultShowGravityGrid);
     sceneManager.showGravityGrid = enableGrid;
+    const nextShowLabels = scenario.missionConfig ? true : get().showLabels;
+    sceneManager.showLabels = nextShowLabels;
+
+    const nextRefFrame: ReferenceFrameMode = scenario.defaultReferenceFrame ?? 'inertial';
+    const targetBody = scenario.defaultTargetBodyName
+      ? engine.bodies.find((b) => b.alive && b.name === scenario.defaultTargetBodyName) ?? null
+      : null;
+    sceneManager.setReferenceFrameMode(nextRefFrame);
+    sceneManager.setSpacecraftTarget(targetBody?.id ?? null);
+
+    if (scenario.missionConfig) {
+      engine.initMission(scenario.missionConfig);
+      const missionCraft = engine.bodies.find(
+        (b) => b.alive && b.category === 'spacecraft' && b.name === scenario.missionConfig?.spacecraftName
+      );
+      if (missionCraft) {
+        sceneManager.selectedBodyId = missionCraft.id;
+      }
+    }
 
     if (scenario.autoLaunchCme) {
       engine.launchCME();
@@ -498,11 +573,13 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
     set({
       scenarioId: scenario.id,
       paused: false,
+      scaleMode: nextScaleMode,
       timeScale: scenario.defaultTimeScale,
       simTime: 0,
       debrisCount: 0,
       galaxyStarCount: engine.galaxy.stars.length,
       showGravityGrid: enableGrid,
+      showLabels: nextShowLabels,
       cameraMode: 'orbit',
       cameraTargetName: null,
       spawnActive: false,
@@ -519,6 +596,16 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
       earthWeatherProbe: null,
       cupolaStationId: null,
       cupolaTelemetry: null,
+      spacecraftTargetId: targetBody?.id ?? null,
+      referenceFrameMode: nextRefFrame,
+      maneuverNodes: [],
+      spacecraftHud: null,
+      orbitForecastSummary: null,
+      orbitMarkers: [],
+      activeMission: engine.activeMission
+        ? { ...engine.activeMission, steps: engine.activeMission.steps.map((s) => ({ ...s })) }
+        : null,
+      soiWarpActive: false,
       astroStackStatus: {
         stacking: false,
         stackedFrames: 0,
@@ -549,19 +636,21 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
   togglePause: () => {
     const { engine, paused } = get();
     if (!engine) return;
+    engine.cancelSoiWarp();
     engine.paused = !paused;
-    set({ paused: engine.paused });
+    set({ paused: engine.paused, soiWarpActive: false });
   },
 
   setTimeScale: (secPerSec) => {
     const { engine } = get();
     if (!engine) return;
+    engine.cancelSoiWarp();
     engine.timeScale = secPerSec;
     if (engine.paused && secPerSec > 0) {
       engine.paused = false;
       set({ paused: false });
     }
-    set({ timeScale: secPerSec });
+    set({ timeScale: secPerSec, soiWarpActive: false });
   },
 
   setScaleMode: (mode) => {
@@ -1051,6 +1140,300 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
     if (sat) {
       get().showToast(`🛰️ 已聚焦实时过境目标：${sat.displayName}`);
     }
+  },
+
+  setSpacecraftTarget: (targetId) => {
+    const { sceneManager } = get();
+    sceneManager?.setSpacecraftTarget(targetId);
+    set({ spacecraftTargetId: targetId });
+  },
+
+  setReferenceFrameMode: (mode) => {
+    const { sceneManager } = get();
+    sceneManager?.setReferenceFrameMode(mode);
+    set({ referenceFrameMode: mode });
+    get().showToast(
+      mode === 'rotating'
+        ? '已切换至：双星共转参考系（可直观查看 8 字自由返回轨道）'
+        : '已切换至：惯性参考系'
+    );
+  },
+
+  createManeuverNode: (spacecraftId, timeOffsetSec = 600) => {
+    const { engine, sceneManager } = get();
+    if (!engine) return;
+    const craft = engine.getBody(spacecraftId);
+    if (!craft || !craft.propulsion) return;
+
+    // Replace existing node for cleanliness
+    engine.maneuverNodes = engine.maneuverNodes.filter((n) => n.spacecraftId !== spacecraftId);
+    const id = `node_${Date.now()}`;
+    const node: ManeuverNode = {
+      id,
+      spacecraftId,
+      execSimTime: engine.simTime + Math.max(30, timeOffsetSec),
+      prograde: 100,
+      normal: 0,
+      radial: 0,
+      totalDv: 100,
+      burnDurationSec: computeBurnDuration(craft.propulsion, 100),
+      autoExecute: false,
+      state: 'planned',
+      remainingDv: 100,
+    };
+    engine.maneuverNodes.push(node);
+    sceneManager?.invalidateOrbitForecast();
+    set({ maneuverNodes: engine.maneuverNodes.map((n) => ({ ...n })) });
+    cosmosAudio.playSpawnPing();
+  },
+
+  updateManeuverNode: (nodeId, patch) => {
+    const { engine, sceneManager } = get();
+    if (!engine) return;
+    const node = engine.maneuverNodes.find((n) => n.id === nodeId);
+    if (!node || node.state === 'burning' || node.state === 'done') return;
+
+    if (patch.execSimTime !== undefined) {
+      node.execSimTime = Math.max(engine.simTime + 10, patch.execSimTime);
+    }
+    if (patch.prograde !== undefined) node.prograde = patch.prograde;
+    if (patch.normal !== undefined) node.normal = patch.normal;
+    if (patch.radial !== undefined) node.radial = patch.radial;
+
+    node.totalDv = Math.hypot(node.prograde, node.normal, node.radial);
+    node.remainingDv = node.totalDv;
+    const craft = engine.getBody(node.spacecraftId);
+    if (craft?.propulsion) {
+      node.burnDurationSec = computeBurnDuration(craft.propulsion, node.totalDv);
+    }
+
+    sceneManager?.invalidateOrbitForecast();
+    set({ maneuverNodes: engine.maneuverNodes.map((n) => ({ ...n })) });
+  },
+
+  removeManeuverNode: (nodeId) => {
+    const { engine, sceneManager } = get();
+    if (!engine) return;
+    const targetNode = engine.maneuverNodes.find((n) => n.id === nodeId);
+    if (targetNode) {
+      const craft = engine.getBody(targetNode.spacecraftId);
+      if (craft?.propulsion) {
+        craft.propulsion.throttle = 0;
+      }
+    }
+    engine.maneuverNodes = engine.maneuverNodes.filter((n) => n.id !== nodeId);
+    sceneManager?.invalidateOrbitForecast();
+    set({ maneuverNodes: engine.maneuverNodes.map((n) => ({ ...n })) });
+  },
+
+  generateReferenceTransferNode: (spacecraftId) => {
+    const { engine, sceneManager, spacecraftTargetId } = get();
+    if (!engine || !sceneManager) return;
+    const craft = engine.getBody(spacecraftId);
+    if (!craft || !craft.propulsion) return;
+
+    let target = spacecraftTargetId ? engine.getBody(spacecraftTargetId) : null;
+    if (!target && engine.activeMission) {
+      target =
+        engine.bodies.find((b) => b.alive && b.name === engine.activeMission?.targetBodyName) ??
+        null;
+    }
+    if (!target) {
+      target =
+        engine.bodies.find((b) => b.alive && b.name === '月球') ??
+        engine.bodies.find((b) => b.alive && b.name === '火星') ??
+        engine.bodies.find((b) => b.alive && b.name === '木星') ??
+        null;
+    }
+    if (!target) {
+      get().showToast('请先在下方选定一个目标天体');
+      return;
+    }
+
+    const res = computeTransferReferenceNode(
+      craft,
+      target,
+      engine.bodies,
+      engine.simTime,
+      `node_${Date.now()}`
+    );
+    engine.maneuverNodes = engine.maneuverNodes.filter((n) => n.spacecraftId !== spacecraftId);
+    engine.maneuverNodes.push(res.node);
+    const dtToNode = Math.max(60, res.node.execSimTime - engine.simTime);
+    const maxPlanningScale = Math.max(1, Math.min(15, dtToNode / 180));
+    if (engine.timeScale > maxPlanningScale) {
+      engine.timeScale = maxPlanningScale;
+    }
+    sceneManager.setSpacecraftTarget(target.id);
+    sceneManager.invalidateOrbitForecast();
+
+    cosmosAudio.playSpawnPing();
+    set({
+      spacecraftTargetId: target.id,
+      timeScale: engine.timeScale,
+      maneuverNodes: engine.maneuverNodes.map((n) => ({ ...n })),
+    });
+    const dv = Math.round(res.node.totalDv);
+    const rem = Math.round(computeRemainingDv(craft.propulsion));
+    get().showToast(
+      `⚡ 已生成飞往「${target.name}」参考机动节点：Δv ${dv.toLocaleString()} m/s（剩余预算 ${rem.toLocaleString()} m/s）`
+    );
+  },
+
+  executeManeuverNodeAuto: (nodeId) => {
+    const { engine, sceneManager } = get();
+    if (!engine) return;
+    const node = engine.maneuverNodes.find((n) => n.id === nodeId);
+    if (!node || node.state === 'done') return;
+
+    if (node.autoExecute) {
+      node.autoExecute = false;
+      node.state = 'planned';
+      engine.timeScale = Math.min(engine.timeScale, 60);
+      const craft = engine.getBody(node.spacecraftId);
+      if (craft?.propulsion) craft.propulsion.throttle = 0;
+      set({
+        timeScale: engine.timeScale,
+        maneuverNodes: engine.maneuverNodes.map((n) => ({ ...n })),
+      });
+      get().showToast('已暂停/取消自动节点点火');
+      return;
+    }
+
+    engine.cancelSoiWarp();
+    node.autoExecute = true;
+    node.state = 'warping';
+    engine.paused = false;
+    sceneManager?.invalidateOrbitForecast();
+    set({
+      paused: false,
+      soiWarpActive: false,
+      maneuverNodes: engine.maneuverNodes.map((n) => ({ ...n })),
+    });
+    get().showToast('🔥 正在时间加速接近机动节点，到达窗口后将自动点燃引擎...');
+  },
+
+  warpSpacecraftToTargetSoi: (spacecraftId) => {
+    const { engine, sceneManager, spacecraftTargetId } = get();
+    if (!engine) return;
+
+    if (engine.soiWarp) {
+      engine.cancelSoiWarp();
+      engine.timeScale = Math.min(engine.timeScale, 120);
+      set({ soiWarpActive: false, timeScale: engine.timeScale });
+      get().showToast('已停止目标 SOI 快进巡航');
+      return;
+    }
+
+    let target = spacecraftTargetId ? engine.getBody(spacecraftTargetId) : null;
+    if (!target && engine.activeMission) {
+      target =
+        engine.bodies.find((b) => b.alive && b.name === engine.activeMission?.targetBodyName) ??
+        null;
+    }
+    if (!target) {
+      target =
+        engine.bodies.find((b) => b.alive && b.name === '月球') ??
+        engine.bodies.find((b) => b.alive && b.name === '火星') ??
+        engine.bodies.find((b) => b.alive && b.name === '木星') ??
+        null;
+    }
+    if (!target) {
+      get().showToast('请先选择一个目标天体');
+      return;
+    }
+
+    const mode =
+      engine.activeMission?.missionId === 'jupiter_slingshot' ? 'through_flyby' : 'to_soi';
+    sceneManager?.setSpacecraftTarget(target.id);
+    sceneManager?.invalidateOrbitForecast();
+    engine.startSoiWarp(spacecraftId, target.id, mode);
+    cosmosAudio.playSpawnPing();
+    set({
+      spacecraftTargetId: target.id,
+      paused: false,
+      soiWarpActive: true,
+    });
+    get().showToast(
+      mode === 'through_flyby'
+        ? `⏩ 正在加速飞掠「${target.name}」，观察引力弹弓加速过程...`
+        : `⏩ 正在快进飞向「${target.name}」引力影响区（入区后自动减速）...`
+    );
+  },
+
+  focusSpacecraftCloseUp: () => {
+    const { engine, sceneManager, selectedBodyId, activeMission } = get();
+    if (!engine || !sceneManager) return;
+    let craft = selectedBodyId ? engine.getBody(selectedBodyId) : null;
+    if (!craft || craft.category !== 'spacecraft') {
+      craft =
+        (activeMission
+          ? engine.bodies.find((b) => b.alive && b.name === activeMission.spacecraftName)
+          : null) ??
+        engine.bodies.find((b) => b.alive && b.category === 'spacecraft') ??
+        null;
+    }
+    if (!craft) return;
+    sceneManager.exitSpecialCameraMode(false);
+    sceneManager.selectedBodyId = craft.id;
+    sceneManager.focusOnBody(craft.id, true);
+    cosmosAudio.playSpawnPing();
+    set({
+      selectedBodyId: craft.id,
+      focusBodyId: craft.id,
+      cameraMode: 'orbit',
+      cameraTargetName: null,
+    });
+  },
+
+  focusMissionOverview: () => {
+    const { sceneManager } = get();
+    if (!sceneManager) return;
+    sceneManager.resetCameraToMissionOverview();
+    cosmosAudio.playSpawnPing();
+    set({
+      selectedBodyId: sceneManager.selectedBodyId,
+      focusBodyId: sceneManager.focusBodyId,
+      cameraMode: 'orbit',
+      cameraTargetName: null,
+    });
+  },
+
+  loadNextSpaceflightMission: () => {
+    const missionOrder = ['apollo_lunar', 'mars_hohmann', 'jupiter_slingshot'];
+    const curIdx = missionOrder.indexOf(get().scenarioId);
+    const nextId = missionOrder[(curIdx + 1) % missionOrder.length];
+    get().loadScenario(nextId);
+  },
+
+  setSpacecraftManualThrust: (spacecraftId, axis) => {
+    const { engine, sceneManager } = get();
+    if (!engine) return;
+    const craft = engine.getBody(spacecraftId);
+    if (!craft?.propulsion) return;
+    craft.propulsion.manualAxis = axis;
+    if (axis && engine.paused) {
+      engine.paused = false;
+      set({ paused: false });
+    }
+    sceneManager?.invalidateOrbitForecast();
+  },
+
+  syncSpacecraftHud: (hud, summary, markers, mission) => {
+    const { engine } = get();
+    set({
+      spacecraftHud: hud,
+      orbitForecastSummary: summary,
+      orbitMarkers: markers,
+      activeMission: mission,
+      ...(engine
+        ? {
+            timeScale: engine.timeScale,
+            soiWarpActive: Boolean(engine.soiWarp),
+            maneuverNodes: engine.maneuverNodes.map((n) => ({ ...n })),
+          }
+        : {}),
+    });
   },
 
   addDirectorKeyframe: (name) => {
@@ -1849,6 +2232,10 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
 
   pushCollisionToast: (event) => {
     cosmosAudio.playCollision(event.impactEnergy, event.catastrophic);
+    if (event.absorbedName.includes('飞船') || event.absorbedName.includes('探针') || event.absorbedName.includes('指令舱') || event.absorbedName.includes('货运舰')) {
+      get().showToast(`🚨 任务失败：${event.absorbedName} 撞毁于 ${event.survivorName} 表面`);
+      return;
+    }
     get().showToast(
       event.catastrophic
         ? `☄️ 灾难性撞击：${event.survivorName} 与 ${event.absorbedName} 剧烈撞击并抛射碎片云！`

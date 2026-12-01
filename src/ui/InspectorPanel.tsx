@@ -2,18 +2,25 @@ import { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  ChevronDown,
+  ChevronUp,
   CloudRain,
   Compass,
   Eye,
+  FastForward,
+  Flame,
   Focus,
   Globe,
   Leaf,
   Lock,
+  Map as MapIcon,
   Navigation,
   Orbit,
+  Plus,
   RefreshCw,
   Rocket,
   Sparkles,
+  Target,
   Trash2,
   Unlock,
   Wind,
@@ -21,6 +28,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  DAY,
   formatMass,
   formatRadius,
   HOUR,
@@ -34,7 +42,7 @@ import {
 import { getWormholeDestinationName, WORMHOLE_DESTINATIONS } from '../scenarios/presets';
 import { formatTimestampAndAge, LIVE_EARTH_QUICK_CITIES } from '../services/liveEarthService';
 import { useCosmosStore } from '../store/useCosmosStore';
-import { BodyCategory, LiveEarthCloudSource } from '../types/cosmos';
+import { BodyCategory, LiveEarthCloudSource, ManualThrustAxis } from '../types/cosmos';
 
 const CATEGORY_LABELS: Record<BodyCategory, string> = {
   star: '恒星',
@@ -46,9 +54,13 @@ const CATEGORY_LABELS: Record<BodyCategory, string> = {
   comet: '双尾冰彗星',
   black_hole: '黑洞',
   neutron_star: '中子星 / 脉冲星',
+  spacecraft: '深空航天器',
 };
 
 function getMassUnit(category: BodyCategory, massKg: number): { label: string; unitKg: number } {
+  if (category === 'spacecraft') {
+    return { label: 'kg', unitKg: 1 };
+  }
   if (category === 'star' || category === 'black_hole' || category === 'neutron_star' || massKg >= 0.05 * M_SUN) {
     return { label: 'M☉', unitKg: M_SUN };
   }
@@ -59,6 +71,9 @@ function getMassUnit(category: BodyCategory, massKg: number): { label: string; u
 }
 
 function getRadiusUnit(category: BodyCategory, radiusM: number): { label: string; unitM: number } {
+  if (category === 'spacecraft') {
+    return { label: 'm', unitM: 1 };
+  }
   if (category === 'star' || radiusM >= 0.15 * R_SUN) {
     return { label: 'R☉', unitM: R_SUN };
   }
@@ -66,6 +81,14 @@ function getRadiusUnit(category: BodyCategory, radiusM: number): { label: string
     return { label: 'R⊕', unitM: R_EARTH };
   }
   return { label: 'km', unitM: 1000 };
+}
+
+function formatOrbitAlt(altM: number | null | undefined): string {
+  if (altM === null || altM === undefined) return '逃逸双曲线';
+  const km = altM / 1000;
+  if (Math.abs(km) >= 1_000_000) return `${(altM / 1.495978707e11).toFixed(3)} AU`;
+  if (Math.abs(km) >= 10_000) return `${(km / 1000).toFixed(1)}k km`;
+  return `${Math.round(km).toLocaleString()} km`;
 }
 
 export function InspectorPanel() {
@@ -103,12 +126,29 @@ export function InspectorPanel() {
   const focusAndProbeEarthLocation = useCosmosStore((s) => s.focusAndProbeEarthLocation);
   const enterStationCupola = useCosmosStore((s) => s.enterStationCupola);
   const focusEarthSatellite = useCosmosStore((s) => s.focusEarthSatellite);
+  const simTime = useCosmosStore((s) => s.simTime);
+  const spacecraftHud = useCosmosStore((s) => s.spacecraftHud);
+  const spacecraftTargetId = useCosmosStore((s) => s.spacecraftTargetId);
+  const orbitForecastSummary = useCosmosStore((s) => s.orbitForecastSummary);
+  const maneuverNodes = useCosmosStore((s) => s.maneuverNodes);
+  const soiWarpActive = useCosmosStore((s) => s.soiWarpActive);
+  const setSpacecraftTarget = useCosmosStore((s) => s.setSpacecraftTarget);
+  const createManeuverNode = useCosmosStore((s) => s.createManeuverNode);
+  const updateManeuverNode = useCosmosStore((s) => s.updateManeuverNode);
+  const removeManeuverNode = useCosmosStore((s) => s.removeManeuverNode);
+  const generateReferenceTransferNode = useCosmosStore((s) => s.generateReferenceTransferNode);
+  const executeManeuverNodeAuto = useCosmosStore((s) => s.executeManeuverNodeAuto);
+  const warpSpacecraftToTargetSoi = useCosmosStore((s) => s.warpSpacecraftToTargetSoi);
+  const focusSpacecraftCloseUp = useCosmosStore((s) => s.focusSpacecraftCloseUp);
+  const focusMissionOverview = useCosmosStore((s) => s.focusMissionOverview);
+  const setSpacecraftManualThrust = useCosmosStore((s) => s.setSpacecraftManualThrust);
 
   const body = selectedBodyId ? bodies.find((b) => b.id === selectedBodyId) ?? null : null;
 
   const [massInput, setMassInput] = useState('');
   const [radiusInput, setRadiusInput] = useState('');
   const [speedInput, setSpeedInput] = useState('');
+  const [advancedSpacecraftOpen, setAdvancedSpacecraftOpen] = useState(false);
 
   useEffect(() => {
     if (!body) return;
@@ -292,7 +332,11 @@ export function InspectorPanel() {
             <Focus size={13} />
             拉近观察
           </button>
-          {!body.galaxyType && !body.isWormhole && body.category !== 'star' && body.category !== 'black_hole' && (
+          {!body.galaxyType &&
+            !body.isWormhole &&
+            body.category !== 'star' &&
+            body.category !== 'black_hole' &&
+            body.category !== 'spacecraft' && (
             <button
               className="hud-btn active"
               onClick={() => enterSurfaceView(body.id)}
@@ -365,6 +409,47 @@ export function InspectorPanel() {
               </div>
             </div>
           </div>
+        ) : body.category === 'spacecraft' && body.propulsion ? (
+          <div className="stat-grid">
+            <div className="stat-card">
+              <div className="stat-label">飞船质量</div>
+              <div className="stat-value mono">{(body.mass / 1000).toFixed(1)} t</div>
+            </div>
+            <div className="stat-card">
+              <div className="stat-label">引擎比冲 Isp</div>
+              <div className="stat-value mono">{body.propulsion.ispSec} s</div>
+            </div>
+            <div className="stat-card">
+              <div className="stat-label">相对速度</div>
+              <div className="stat-value mono">
+                {((spacecraftHud?.elements?.relSpeedMS ?? body.speed) / 1000).toFixed(2)} km/s
+              </div>
+            </div>
+            <div className="stat-card">
+              <div className="stat-label">剩余 Δv</div>
+              <div className="stat-value mono" style={{ color: '#63e8ff' }}>
+                {spacecraftHud
+                  ? `${Math.round(spacecraftHud.remainingDv).toLocaleString()} m/s`
+                  : '—'}
+              </div>
+            </div>
+            <div className="stat-card">
+              <div className="stat-label">近拱点 Pe</div>
+              <div className="stat-value mono">
+                {formatOrbitAlt(
+                  orbitForecastSummary?.peAltM ?? spacecraftHud?.elements?.periapsisAltM
+                )}
+              </div>
+            </div>
+            <div className="stat-card">
+              <div className="stat-label">远拱点 Ap</div>
+              <div className="stat-value mono">
+                {formatOrbitAlt(
+                  orbitForecastSummary?.apAltM ?? spacecraftHud?.elements?.apoapsisAltM
+                )}
+              </div>
+            </div>
+          </div>
         ) : (
           <div className="stat-grid">
             <div className="stat-card">
@@ -422,8 +507,344 @@ export function InspectorPanel() {
           </div>
         )}
 
+        {/* Spacecraft Orbital Mechanics & Maneuver Planner */}
+        {body.category === 'spacecraft' && body.propulsion && (() => {
+          const prop = body.propulsion;
+          const elem = spacecraftHud?.elements;
+          const activeNode =
+            maneuverNodes.find((n) => n.spacecraftId === body.id && n.state !== 'done') ?? null;
+          const targetCandidates = bodies.filter(
+            (b) => b.id !== body.id && b.category !== 'spacecraft' && !b.galaxyType && !b.nebulaType
+          );
+          const curTarget = targetCandidates.find((b) => b.id === spacecraftTargetId) ?? null;
+          const timeOffsetMax = elem?.orbitalPeriodSec
+            ? Math.max(1800, Math.round(elem.orbitalPeriodSec * 1.2))
+            : 2 * DAY;
+          const maxSliderDv = prop.ispSec > 1000 ? 6000 : 4500;
+
+          const padAxes: { axis: ManualThrustAxis; label: string }[] = [
+            { axis: 'prograde', label: '顺行 (I)' },
+            { axis: 'retrograde', label: '逆行 (K)' },
+            { axis: 'normal', label: '法向+ (J)' },
+            { axis: 'antinormal', label: '法向- (L)' },
+            { axis: 'radial_out', label: '径向外 (U)' },
+            { axis: 'radial_in', label: '径向内 (O)' },
+          ];
+
+          return (
+            <div className="control-section maneuver-section">
+              <div className="section-title" style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span>🚀 轨道力学与机动规划器</span>
+                <span className="mono" style={{ color: '#63e8ff', fontSize: 10.5 }}>
+                  推进剂 {Math.round(spacecraftHud?.fuelPct ?? 100)}%
+                </span>
+              </div>
+
+              {/* Top always-visible quick view & flight workflow buttons */}
+              <div className="btn-row">
+                <button
+                  type="button"
+                  className="hud-btn"
+                  style={{ flex: 1, justifyContent: 'center', fontSize: 11 }}
+                  onClick={focusSpacecraftCloseUp}
+                >
+                  <Eye size={12} />
+                  近看飞船
+                </button>
+                <button
+                  type="button"
+                  className="hud-btn"
+                  style={{ flex: 1, justifyContent: 'center', fontSize: 11 }}
+                  onClick={focusMissionOverview}
+                >
+                  <MapIcon size={12} />
+                  全景轨道
+                </button>
+              </div>
+
+              {curTarget && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                  {!activeNode ? (
+                    <button
+                      type="button"
+                      className="hud-btn active"
+                      style={{ width: '100%', justifyContent: 'center' }}
+                      onClick={() => generateReferenceTransferNode(body.id)}
+                      title="根据当前轨道与霍曼/多体引力窗口自动求解精准参考变轨节点"
+                    >
+                      <Target size={13} />
+                      一键生成转移参考节点
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className={`hud-btn ${activeNode.autoExecute ? 'amber active' : 'active'}`}
+                      style={{ width: '100%', justifyContent: 'center' }}
+                      onClick={() => executeManeuverNodeAuto(activeNode.id)}
+                    >
+                      <Flame size={13} />
+                      {activeNode.state === 'burning'
+                        ? `自动点火中 · 剩余 ${Math.round(activeNode.remainingDv)} m/s（点击中止）`
+                        : activeNode.state === 'warping'
+                          ? '正在加速接近节点…（点击取消）'
+                          : '加速至节点并自动点火'}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className={`hud-btn ${soiWarpActive ? 'amber active' : ''}`}
+                    style={{ width: '100%', justifyContent: 'center', fontSize: 11.5 }}
+                    onClick={() => warpSpacecraftToTargetSoi(body.id)}
+                  >
+                    <FastForward size={13} />
+                    {soiWarpActive ? '停止快进目标 SOI' : '快进至目标引力区 (SOI)'}
+                  </button>
+                </div>
+              )}
+
+              {elem && (
+                <div className="stat-grid">
+                  <div className="stat-card">
+                    <div className="stat-label">主引力源 (SOI)</div>
+                    <div className="stat-value" style={{ fontSize: 11.5 }}>{elem.primaryName}</div>
+                  </div>
+                  <div className="stat-card">
+                    <div className="stat-label">偏心率 / 倾角</div>
+                    <div className="stat-value mono" style={{ fontSize: 11.5 }}>
+                      e={elem.eccentricity.toFixed(3)} · {elem.inclinationDeg.toFixed(1)}°
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="exact-row" style={{ marginTop: 2 }}>
+                <span className="exact-label">目标天体</span>
+                <select
+                  className="hud-select"
+                  style={{ flex: 1, minWidth: 0, height: 28, fontSize: 11.5 }}
+                  value={curTarget?.id ?? ''}
+                  onChange={(e) => setSpacecraftTarget(e.target.value || null)}
+                >
+                  <option value="">无（仅当前轨道）</option>
+                  {targetCandidates.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {curTarget && (
+                <div className="maneuver-window-card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ color: 'var(--text-secondary)' }}>目标交会 / 相位窗口</span>
+                    <span
+                      className="mono"
+                      style={{
+                        color: orbitForecastSummary?.transferWindowReady ? '#48f5a8' : '#ffd166',
+                        fontWeight: 600,
+                      }}
+                    >
+                      {orbitForecastSummary?.phaseAngleDeg !== null &&
+                      orbitForecastSummary?.phaseAngleDeg !== undefined
+                        ? `相位 ${orbitForecastSummary.phaseAngleDeg.toFixed(1)}°${
+                            orbitForecastSummary.idealPhaseAngleDeg !== null
+                              ? ` (理想 ${orbitForecastSummary.idealPhaseAngleDeg.toFixed(1)}°)`
+                              : ''
+                          }`
+                        : orbitForecastSummary?.transferWindowReady
+                          ? '到达捕获窗口'
+                          : '引力影响区分析'}
+                    </span>
+                  </div>
+                  {orbitForecastSummary?.closestApproach && (
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5 }}>
+                      <span style={{ color: 'var(--text-secondary)' }}>预测最近交会 (CA)</span>
+                      <span
+                        className="mono"
+                        style={{
+                          color: orbitForecastSummary.closestApproach.entersSoi ? '#48f5a8' : '#ffb86b',
+                        }}
+                      >
+                        {formatOrbitAlt(orbitForecastSummary.closestApproach.altitudeM)}
+                        {orbitForecastSummary.closestApproach.entersSoi ? ' · 进入 SOI!' : ''}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {activeNode && (
+                <div className="maneuver-window-card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ fontWeight: 600, color: '#ffcf70' }}>
+                      机动节点 · 总 Δv {Math.round(activeNode.totalDv).toLocaleString()} m/s
+                    </span>
+                    <button
+                      className="hud-btn danger icon-only"
+                      style={{ width: 22, height: 22 }}
+                      onClick={() => removeManeuverNode(activeNode.id)}
+                      title="删除机动节点"
+                    >
+                      <Trash2 size={11} />
+                    </button>
+                  </div>
+
+                  <div className="mono" style={{ fontSize: 10, color: 'var(--text-secondary)' }}>
+                    点火倒计时 T-
+                    {Math.max(0, Math.round(activeNode.execSimTime - simTime)).toLocaleString()}s · 预计燃烧{' '}
+                    {activeNode.burnDurationSec.toFixed(0)}s
+                  </div>
+
+                  <div className="slider-row">
+                    <div className="slider-header">
+                      <span>节点位置提前/延后</span>
+                      <span className="mono">
+                        +{Math.max(10, Math.round(activeNode.execSimTime - simTime))}s
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      className="cosmos-slider"
+                      min={15}
+                      max={timeOffsetMax}
+                      step={Math.max(10, Math.round(timeOffsetMax / 180))}
+                      disabled={activeNode.state === 'burning'}
+                      value={Math.min(timeOffsetMax, Math.max(15, activeNode.execSimTime - simTime))}
+                      onChange={(e) =>
+                        updateManeuverNode(activeNode.id, {
+                          execSimTime: simTime + parseFloat(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+
+                  <div className="slider-row">
+                    <div className="slider-header">
+                      <span>顺行 / 逆行 (Δv)</span>
+                      <span className="mono" style={{ color: '#48f5a8' }}>
+                        {activeNode.prograde >= 0 ? '+' : ''}
+                        {Math.round(activeNode.prograde)} m/s
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      className="cosmos-slider"
+                      min={-maxSliderDv}
+                      max={maxSliderDv}
+                      step={10}
+                      disabled={activeNode.state === 'burning'}
+                      value={Math.max(-maxSliderDv, Math.min(maxSliderDv, activeNode.prograde))}
+                      onChange={(e) =>
+                        updateManeuverNode(activeNode.id, { prograde: parseFloat(e.target.value) })
+                      }
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Collapsible Advanced / Pro Manual Controls */}
+              <button
+                type="button"
+                className="hud-btn inspector-advanced-toggle"
+                onClick={() => setAdvancedSpacecraftOpen((v) => !v)}
+              >
+                <span>⚙️ 专业手动微调（高级）</span>
+                {advancedSpacecraftOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              </button>
+
+              {advancedSpacecraftOpen && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {!activeNode && (
+                    <button
+                      type="button"
+                      className="hud-btn"
+                      style={{ width: '100%', justifyContent: 'center' }}
+                      onClick={() => createManeuverNode(body.id, Math.min(900, timeOffsetMax * 0.25))}
+                    >
+                      <Plus size={13} />
+                      在前方轨道添加自定义机动节点
+                    </button>
+                  )}
+
+                  {activeNode && (
+                    <div className="maneuver-window-card">
+                      <div className="slider-row">
+                        <div className="slider-header">
+                          <span>法向变轨 (Normal)</span>
+                          <span className="mono" style={{ color: '#c58aff' }}>
+                            {activeNode.normal >= 0 ? '+' : ''}
+                            {Math.round(activeNode.normal)} m/s
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          className="cosmos-slider"
+                          min={-1500}
+                          max={1500}
+                          step={10}
+                          disabled={activeNode.state === 'burning'}
+                          value={Math.max(-1500, Math.min(1500, activeNode.normal))}
+                          onChange={(e) =>
+                            updateManeuverNode(activeNode.id, { normal: parseFloat(e.target.value) })
+                          }
+                        />
+                      </div>
+
+                      <div className="slider-row">
+                        <div className="slider-header">
+                          <span>径向调整 (Radial)</span>
+                          <span className="mono" style={{ color: '#5ce1ff' }}>
+                            {activeNode.radial >= 0 ? '+' : ''}
+                            {Math.round(activeNode.radial)} m/s
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          className="cosmos-slider"
+                          min={-1500}
+                          max={1500}
+                          step={10}
+                          disabled={activeNode.state === 'burning'}
+                          value={Math.max(-1500, Math.min(1500, activeNode.radial))}
+                          onChange={(e) =>
+                            updateManeuverNode(activeNode.id, { radial: parseFloat(e.target.value) })
+                          }
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="section-title" style={{ marginTop: 2 }}>
+                    手动姿态微调推力（按住喷射）
+                  </div>
+                  <div className="maneuver-pad-grid">
+                    {padAxes.map((item) => {
+                      const active = prop.manualAxis === item.axis;
+                      return (
+                        <button
+                          key={item.axis}
+                          className={`hud-btn maneuver-pad-btn ${active ? 'amber active' : ''}`}
+                          onPointerDown={() => setSpacecraftManualThrust(body.id, item.axis)}
+                          onPointerUp={() => setSpacecraftManualThrust(body.id, null)}
+                          onPointerLeave={() => {
+                            if (prop.manualAxis === item.axis) setSpacecraftManualThrust(body.id, null);
+                          }}
+                        >
+                          {item.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
         {/* Mass & Radius Exact Editor */}
-        {!body.galaxyType && !body.isWormhole && (
+        {!body.galaxyType && !body.isWormhole && body.category !== 'spacecraft' && (
         <>
         <div className="control-section">
           <div className="section-title">质量与尺寸（精确编辑）</div>
