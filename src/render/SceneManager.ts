@@ -25,6 +25,14 @@ import {
   findSpacecraftPrimary,
   propagateNBodyForecast,
 } from '../physics/orbitalMechanics';
+import {
+  altAzToWorldDir,
+  computeObserverBasisWorld,
+  computeObserverSurfacePosMeters,
+  julianDateToDate,
+  ObserverBasis,
+  worldDirToAltAz,
+} from '../physics/ephemeris';
 import { SimulationEngine } from '../physics/SimulationEngine';
 import {
   AstroPhotoSettings,
@@ -48,11 +56,16 @@ import {
   LiveEarthVisualConfig,
   ManualThrustAxis,
   MissionState,
+  NeoCloseApproach,
+  ObservatorySkySettings,
+  ObservatoryTelemetry,
   OrbitForecastSummary,
   OrbitMarkerScreen,
   ReferenceFrameMode,
   ScaleMode,
   ScreenLabel,
+  SdoChannel,
+  SkyScreenLabel,
   SpacecraftHudTelemetry,
   SpawnTemplate,
   SupernovaEvent,
@@ -78,7 +91,9 @@ import {
 } from './DirectorEngine';
 import { GalaxyRenderer } from './GalaxyRenderer';
 import { HighEnergyRenderer } from './HighEnergyRenderer';
+import { NeoRadarRenderer } from './NeoRadarRenderer';
 import { OrbitOverlayRenderer } from './OrbitOverlayRenderer';
+import { RealSkyRenderer } from './RealSkyRenderer';
 import { computePlayableOrbitLift } from './SpacecraftVisuals';
 import { ScienceOverlays } from './overlays/ScienceOverlays';
 import { SpacetimeGrid } from './overlays/SpacetimeGrid';
@@ -150,6 +165,10 @@ export interface SceneCallbacks {
     markers: OrbitMarkerScreen[],
     mission: MissionState | null
   ) => void;
+  onObservatoryTelemetry?: (telemetry: ObservatoryTelemetry) => void;
+  onSkyLabelsUpdate?: (labels: SkyScreenLabel[]) => void;
+  onRadarLabelsUpdate?: (labels: SkyScreenLabel[]) => void;
+  onObservatoryEarthPick?: (lat: number, lon: number) => void;
 }
 
 export class SceneManager {
@@ -170,6 +189,8 @@ export class SceneManager {
   private spacetimeGrid: SpacetimeGrid;
   private scienceOverlays: ScienceOverlays;
   private orbitOverlayRenderer: OrbitOverlayRenderer;
+  private realSkyRenderer: RealSkyRenderer;
+  private neoRadarRenderer: NeoRadarRenderer;
   private wormholeTunnelFx: WormholeTunnelFX;
   private starfield: THREE.Points;
 
@@ -243,6 +264,47 @@ export class SceneManager {
   private astroStacking = false;
   private astroStackCompleted = false;
   private astroSavedFov = 48;
+
+  // Live Cosmic Observatory & Ground Stargazing state
+  private observatoryActive = false;
+  private earthPickToLand = false;
+  private observatorySkySettings: ObservatorySkySettings = {
+    showAtmosphere: true,
+    showConstellations: true,
+    showStarLabels: true,
+    showMessier: true,
+    showHorizonGrid: true,
+    showEquatorialGrid: false,
+    showEcliptic: true,
+    bortleScale: 1,
+  };
+  private stargazeLat = 38.606;
+  private stargazeLon = 93.896;
+  private stargazeLocationName = '青海冷湖天文台';
+  private stargazeAzDeg = 180;
+  private stargazeAltDeg = 28;
+  private stargazeFov = 58;
+  private isDraggingStargaze = false;
+  private lastStargazePointer = new THREE.Vector2();
+  private stargazeSlew: {
+    startAz: number;
+    startAlt: number;
+    targetAz: number;
+    targetAlt: number;
+    progress: number;
+    duration: number;
+  } | null = null;
+  private stargazeTrackedDirWorld: Vec3 | null = null;
+  private lastSkyLabelsNonEmpty = false;
+  private lastRadarLabelsNonEmpty = false;
+  private neoRadarActive = false;
+  private neoRadarTarget: NeoCloseApproach | null = null;
+  private obsBasis: ObserverBasis | null = null;
+  private obsSunDirWorld = new THREE.Vector3(0, 1, 0);
+  private obsMoonDirWorld = new THREE.Vector3(0, 1, 0);
+  private obsSunAltDeg = -25;
+  private obsEclipseFactor = 0;
+  private obsMoonPhasePct = 50;
 
   // Traversable Wormhole Transit state
   private wormholeTransit: {
@@ -400,6 +462,8 @@ export class SceneManager {
     this.spacetimeGrid = new SpacetimeGrid(this.scene);
     this.scienceOverlays = new ScienceOverlays(this.scene);
     this.orbitOverlayRenderer = new OrbitOverlayRenderer(this.scene);
+    this.realSkyRenderer = new RealSkyRenderer(this.scene);
+    this.neoRadarRenderer = new NeoRadarRenderer(this.scene);
     this.wormholeTunnelFx = new WormholeTunnelFX(this.scene, textures.milkyWay);
 
     // Spawn reference plane & preview meshes
@@ -650,6 +714,293 @@ export class SceneManager {
     this.callbacks.onFlightTelemetry?.(this.flightGearIndex, this.flightVelocity.length());
   }
 
+  public setObservatoryActive(active: boolean): void {
+    this.observatoryActive = active;
+    if (!active) {
+      this.earthPickToLand = false;
+      this.neoRadarActive = false;
+      this.neoRadarTarget = null;
+      this.bodyRenderer.setHiddenBodyId(null);
+      this.bodyRenderer.setStargazeMode(false);
+      this.bodyRenderer.setEphemerisSync(null);
+      this.bodyRenderer.setSolarActivityBoost(0);
+      this.bodyRenderer.setLiveSdoSun(null, '0171', false);
+      if (this.lastSkyLabelsNonEmpty) {
+        this.lastSkyLabelsNonEmpty = false;
+        this.callbacks.onSkyLabelsUpdate?.([]);
+      }
+      if (this.lastRadarLabelsNonEmpty) {
+        this.lastRadarLabelsNonEmpty = false;
+        this.callbacks.onRadarLabelsUpdate?.([]);
+      }
+    } else {
+      this.emitObservatoryTelemetryNow();
+    }
+  }
+
+  public setSolarActivityBoost(boost: number): void {
+    this.bodyRenderer.setSolarActivityBoost(boost);
+  }
+
+  public setLiveSdoSun(tex: THREE.Texture | null, channel: SdoChannel, enabled: boolean): void {
+    this.bodyRenderer.setLiveSdoSun(tex, channel, enabled);
+  }
+
+  public focusSunEarthFacing(sunId: string, onlyIfBacksideOrFar = false): void {
+    const sun = this.engine.getBody(sunId);
+    if (!sun) return;
+    const earth = this.engine.bodies.find(
+      (b) => b.alive && (b.ephemerisKey === 'earth' || b.name.includes('地球'))
+    );
+    const sunToEarth = earth
+      ? new THREE.Vector3(
+          earth.position.x - sun.position.x,
+          earth.position.y - sun.position.y,
+          earth.position.z - sun.position.z
+        )
+      : new THREE.Vector3(0, 0, 1);
+    if (sunToEarth.lengthSq() < 1e-8) {
+      sunToEarth.set(0, 0, 1);
+    } else {
+      sunToEarth.normalize();
+    }
+
+    const r = this.bodyRenderer.getVisual(sunId)?.renderedRadius ?? 5.6;
+    if (onlyIfBacksideOrFar && this.focusBodyId === sunId) {
+      const camOffset = this.camera.position.clone().sub(this.controls.target);
+      const camDist = camOffset.length();
+      if (
+        camDist <= Math.max(r * 9.5, 4.0) &&
+        camDist > 1e-4 &&
+        camOffset.normalize().dot(sunToEarth) >= 0.25
+      ) {
+        return;
+      }
+    }
+
+    this.focusOnBody(sunId, true);
+    const rAfter = this.bodyRenderer.getVisual(sunId)?.renderedRadius ?? r;
+    const viewDir = sunToEarth.clone().add(new THREE.Vector3(0, 0.12, 0)).normalize();
+    this.camera.position
+      .copy(this.controls.target)
+      .addScaledVector(viewDir, Math.max(rAfter * 4.55, 1.5));
+    this.controls.update();
+  }
+
+  public setNeoRadarState(active: boolean, target: NeoCloseApproach | null): void {
+    this.neoRadarActive = active;
+    this.neoRadarTarget = target;
+    if (!active && this.lastRadarLabelsNonEmpty) {
+      this.lastRadarLabelsNonEmpty = false;
+      this.callbacks.onRadarLabelsUpdate?.([]);
+    }
+  }
+
+  public enterNeoRadarView(target: NeoCloseApproach): boolean {
+    const earth = this.engine.bodies.find(
+      (b) => b.alive && (b.ephemerisKey === 'earth' || b.name.includes('地球'))
+    );
+    if (!earth) return false;
+    if (this.cameraMode !== 'orbit') {
+      this.exitSpecialCameraMode(true);
+    }
+    this.setSpawnMode(false, null, this.launchMode);
+    this.observatoryActive = true;
+    this.scaleMode = 'real';
+    this.neoRadarActive = true;
+    this.neoRadarTarget = target;
+    this.focusBodyId = earth.id;
+    this.selectedBodyId = earth.id;
+    this.originMeters = { ...earth.position };
+    this.controls.target.set(0, 0, 0);
+
+    // Frame Earth, GEO ring, 1 LD Moon orbit, and NEO hyperbolic trajectory cleanly
+    const ldScene = (384_400_000) * METERS_TO_SCENE; // ~0.411 scene units
+    const spanLd = Math.max(1.15, Math.min(8.5, target.distLd * 1.45));
+    const camDist = spanLd * ldScene * 2.15;
+    this.camera.position.set(camDist * 0.42, camDist * 0.68, camDist * 0.72);
+    this.camera.up.set(0, 1, 0);
+    this.controls.update();
+    return true;
+  }
+
+  public setObservatorySkySettings(settings: ObservatorySkySettings): void {
+    this.observatorySkySettings = { ...settings };
+  }
+
+  public setEarthPickToLand(enabled: boolean): void {
+    this.earthPickToLand = enabled;
+    this.emitObservatoryTelemetryNow();
+  }
+
+  public enterStargazeMode(
+    latDeg?: number,
+    lonDeg?: number,
+    locationName?: string
+  ): boolean {
+    const earth = this.engine.bodies.find(
+      (b) => b.alive && (b.ephemerisKey === 'earth' || b.name.includes('地球'))
+    );
+    if (!earth) return false;
+    if (latDeg !== undefined) this.stargazeLat = latDeg;
+    if (lonDeg !== undefined) this.stargazeLon = lonDeg;
+    if (locationName !== undefined) this.stargazeLocationName = locationName;
+
+    if (this.cameraMode !== 'orbit' && this.cameraMode !== 'stargaze') {
+      this.exitSpecialCameraMode(false);
+    }
+    this.setSpawnMode(false, null, this.launchMode);
+    this.observatoryActive = true;
+    this.earthPickToLand = false;
+    this.cameraMode = 'stargaze';
+    this.controls.enabled = false;
+    this.selectedBodyId = null;
+    this.focusBodyId = null;
+    this.bodyRenderer.setHiddenBodyId(earth.id);
+    this.bodyRenderer.setStargazeMode(true);
+    this.stargazeTrackedDirWorld = null;
+    this.stargazeSlew = null;
+    if (!this.astroPhotoActive) {
+      this.camera.fov = this.stargazeFov;
+      this.camera.updateProjectionMatrix();
+    }
+    this.updateStargazeCamera(0);
+    this.callbacks.onCameraModeChange('stargaze', this.stargazeLocationName);
+    this.emitObservatoryTelemetryNow();
+    return true;
+  }
+
+  public setStargazeLocation(latDeg: number, lonDeg: number, locationName: string): void {
+    this.stargazeLat = latDeg;
+    this.stargazeLon = lonDeg;
+    this.stargazeLocationName = locationName;
+    if (this.cameraMode === 'stargaze') {
+      this.stargazeTrackedDirWorld = null;
+      this.stargazeSlew = null;
+      this.updateStargazeCamera(0);
+      this.callbacks.onCameraModeChange('stargaze', locationName);
+    }
+    this.emitObservatoryTelemetryNow();
+  }
+
+  public slewStargazeToWorldDir(
+    dirWorld: Vec3
+  ): { altDeg: number; azDeg: number; aboveHorizon: boolean } {
+    const basis = computeObserverBasisWorld(
+      this.stargazeLat,
+      this.stargazeLon,
+      this.engine.ephemerisJd
+    );
+    const { azDeg, altDeg } = worldDirToAltAz(dirWorld, basis);
+    const aboveHorizon = altDeg >= -1.0;
+    const clampedAlt = Math.max(4.5, Math.min(89.0, altDeg));
+    this.stargazeSlew = {
+      startAz: this.stargazeAzDeg,
+      startAlt: this.stargazeAltDeg,
+      targetAz: azDeg,
+      targetAlt: clampedAlt,
+      progress: 0,
+      duration: 0.72,
+    };
+    this.stargazeTrackedDirWorld = aboveHorizon ? { ...dirWorld } : null;
+    return { altDeg, azDeg, aboveHorizon };
+  }
+
+  public emitObservatoryTelemetryNow(): void {
+    if (!this.observatoryActive || !this.callbacks.onObservatoryTelemetry) return;
+    const jd = this.engine.ephemerisJd;
+    const basis = computeObserverBasisWorld(this.stargazeLat, this.stargazeLon, jd);
+    this.obsBasis = basis;
+
+    const earth = this.engine.bodies.find(
+      (b) => b.alive && (b.ephemerisKey === 'earth' || b.name.includes('地球'))
+    );
+    const sun = this.engine.bodies.find(
+      (b) => b.alive && (b.ephemerisKey === 'sun' || b.category === 'star')
+    );
+    const moon = this.engine.bodies.find(
+      (b) => b.alive && (b.ephemerisKey === 'moon' || b.category === 'moon')
+    );
+
+    let sunAltDeg = -25;
+    let sunAzDeg = 180;
+    let moonPhasePct = 50;
+    let eclipseFactor = 0;
+
+    if (earth && sun) {
+      const obsMeters = computeObserverSurfacePosMeters(
+        earth.position,
+        this.stargazeLat,
+        this.stargazeLon,
+        jd
+      );
+      this.obsSunDirWorld
+        .set(sun.position.x - obsMeters.x, sun.position.y - obsMeters.y, sun.position.z - obsMeters.z)
+        .normalize();
+      const sAltAz = worldDirToAltAz(this.obsSunDirWorld, basis);
+      sunAltDeg = sAltAz.altDeg;
+      sunAzDeg = sAltAz.azDeg;
+
+      if (moon) {
+        this.obsMoonDirWorld
+          .set(
+            moon.position.x - obsMeters.x,
+            moon.position.y - obsMeters.y,
+            moon.position.z - obsMeters.z
+          )
+          .normalize();
+        const sepDeg =
+          Math.acos(THREE.MathUtils.clamp(this.obsSunDirWorld.dot(this.obsMoonDirWorld), -1, 1)) *
+          (180 / Math.PI);
+        eclipseFactor = 1.0 - THREE.MathUtils.smoothstep(sepDeg, 0.05, 0.55);
+
+        const s2e = new THREE.Vector3(
+          earth.position.x - sun.position.x,
+          earth.position.y - sun.position.y,
+          earth.position.z - sun.position.z
+        ).normalize();
+        const m2e = new THREE.Vector3(
+          earth.position.x - moon.position.x,
+          earth.position.y - moon.position.y,
+          earth.position.z - moon.position.z
+        ).normalize();
+        // Phase illumination % from Earth-Sun vs Earth-Moon angle
+        const elong =
+          moon.position.x - earth.position.x === 0
+            ? 0
+            : s2e.dot(
+                new THREE.Vector3(
+                  moon.position.x - earth.position.x,
+                  moon.position.y - earth.position.y,
+                  moon.position.z - earth.position.z
+                ).normalize()
+              );
+        void m2e;
+        moonPhasePct = Math.round(((1 + elong) * 0.5) * 100);
+      }
+    }
+
+    this.obsSunAltDeg = sunAltDeg;
+    this.obsEclipseFactor = eclipseFactor;
+    this.obsMoonPhasePct = moonPhasePct;
+
+    this.callbacks.onObservatoryTelemetry({
+      ephemerisJd: jd,
+      utcIso: julianDateToDate(jd).toISOString(),
+      ephemerisLocked: this.engine.ephemerisLocked,
+      latDeg: this.stargazeLat,
+      lonDeg: this.stargazeLon,
+      locationName: this.stargazeLocationName,
+      azDeg: ((this.stargazeAzDeg % 360) + 360) % 360,
+      altDeg: this.stargazeAltDeg,
+      fovDeg: this.camera.fov,
+      sunAltDeg,
+      sunAzDeg,
+      moonPhasePct,
+      earthPickToLand: this.earthPickToLand,
+    });
+  }
+
   public exitSpecialCameraMode(notify = true): void {
     if (this.cameraMode === 'orbit') return;
     const prevMode = this.cameraMode;
@@ -664,13 +1015,37 @@ export class SceneManager {
     this.isDraggingCupola = false;
     this.isDraggingFlightLook = false;
     this.isDraggingFlightRoll = false;
+    this.isDraggingStargaze = false;
+    this.stargazeSlew = null;
+    this.stargazeTrackedDirWorld = null;
     this.bodyRenderer.setHiddenCupolaNoradId(null);
+    this.bodyRenderer.setHiddenBodyId(null);
+    this.bodyRenderer.setStargazeMode(false);
     this.flightKeys.clear();
     this.flightVelocity.set(0, 0, 0);
     this.camera.up.set(0, 1, 0);
     this.controls.enabled = true;
-
-    if (prevMode === 'cupola') {
+    if (prevMode === 'stargaze') {
+      if (this.lastSkyLabelsNonEmpty) {
+        this.lastSkyLabelsNonEmpty = false;
+        this.callbacks.onSkyLabelsUpdate?.([]);
+      }
+      if (!this.astroPhotoActive && Math.abs(this.camera.fov - 48) > 0.05) {
+        this.camera.fov = 48;
+        this.camera.updateProjectionMatrix();
+      }
+      if (notify) {
+        const earth = this.engine.bodies.find(
+          (b) => b.alive && (b.ephemerisKey === 'earth' || b.name.includes('地球'))
+        );
+        if (earth) {
+          this.focusOnBody(earth.id, true);
+        } else {
+          this.controls.target.set(0, 0, 0);
+          this.controls.update();
+        }
+      }
+    } else if (prevMode === 'cupola') {
       if (Math.abs(this.camera.fov - 48) > 0.05) {
         this.camera.fov = 48;
         this.camera.updateProjectionMatrix();
@@ -1133,7 +1508,19 @@ export class SceneManager {
       }
       this.setSpawnMode(false, null, this.launchMode);
       if (!this.astroPhotoActive) {
-        this.astroSavedFov = this.camera.fov;
+        this.astroSavedFov = this.cameraMode === 'stargaze' ? this.stargazeFov : this.camera.fov;
+      }
+      if (this.cameraMode === 'stargaze') {
+        const basis = computeObserverBasisWorld(
+          this.stargazeLat,
+          this.stargazeLon,
+          this.engine.ephemerisJd
+        );
+        this.stargazeTrackedDirWorld = altAzToWorldDir(
+          this.stargazeAzDeg,
+          this.stargazeAltDeg,
+          basis
+        );
       }
       this.astroPhotoActive = true;
       if (settings) {
@@ -1155,8 +1542,9 @@ export class SceneManager {
       this.astroStacking = false;
       this.astroStackCompleted = false;
       this.controls.enabled = this.cameraMode === 'orbit';
-      if (Math.abs(this.camera.fov - this.astroSavedFov) > 0.05) {
-        this.camera.fov = this.astroSavedFov;
+      const restoreFov = this.cameraMode === 'stargaze' ? this.stargazeFov : this.astroSavedFov;
+      if (Math.abs(this.camera.fov - restoreFov) > 0.05) {
+        this.camera.fov = restoreFov;
         this.camera.updateProjectionMatrix();
       }
       this.astroPhotoPipeline.resetStack();
@@ -1202,7 +1590,19 @@ export class SceneManager {
     this.astroPhotoPipeline.resetStack();
     this.astroStacking = true;
     this.astroStackCompleted = false;
-    this.controls.enabled = !this.astroSettings.mountLock;
+    if (this.cameraMode === 'stargaze') {
+      const basis = computeObserverBasisWorld(
+        this.stargazeLat,
+        this.stargazeLon,
+        this.engine.ephemerisJd
+      );
+      this.stargazeTrackedDirWorld = altAzToWorldDir(
+        this.stargazeAzDeg,
+        this.stargazeAltDeg,
+        basis
+      );
+    }
+    this.controls.enabled = !this.astroSettings.mountLock && this.cameraMode === 'orbit';
     this.callbacks.onAstroStackTelemetry?.(
       this.astroPhotoPipeline.getStatus(this.astroSettings, true, false)
     );
@@ -1345,6 +1745,91 @@ export class SceneManager {
 
     const lookTarget = this.camera.position.clone().addScaledVector(lookDir, 10);
     this.camera.lookAt(lookTarget);
+  }
+
+  private updateStargazeCamera(dt: number): void {
+    const earth = this.engine.bodies.find(
+      (b) => b.alive && (b.ephemerisKey === 'earth' || b.name.includes('地球'))
+    );
+    if (!earth) {
+      this.exitSpecialCameraMode(true);
+      return;
+    }
+
+    const jd = this.engine.ephemerisJd;
+    const basis = computeObserverBasisWorld(this.stargazeLat, this.stargazeLon, jd);
+    this.obsBasis = basis;
+
+    const obsMeters = computeObserverSurfacePosMeters(
+      earth.position,
+      this.stargazeLat,
+      this.stargazeLon,
+      jd
+    );
+    this.originMeters.x = obsMeters.x;
+    this.originMeters.y = obsMeters.y;
+    this.originMeters.z = obsMeters.z;
+
+    if (this.stargazeSlew) {
+      this.stargazeSlew.progress = Math.min(
+        1,
+        this.stargazeSlew.progress + dt / Math.max(0.05, this.stargazeSlew.duration)
+      );
+      const t = this.stargazeSlew.progress;
+      const ease = t * t * (3 - 2 * t);
+      const deltaAz =
+        (((this.stargazeSlew.targetAz - this.stargazeSlew.startAz + 540) % 360) - 180);
+      this.stargazeAzDeg = ((this.stargazeSlew.startAz + deltaAz * ease) % 360 + 360) % 360;
+      this.stargazeAltDeg =
+        this.stargazeSlew.startAlt +
+        (this.stargazeSlew.targetAlt - this.stargazeSlew.startAlt) * ease;
+      if (t >= 1) {
+        this.stargazeSlew = null;
+      }
+    } else if (
+      this.astroPhotoActive &&
+      this.astroStacking &&
+      this.astroSettings.mountLock &&
+      this.stargazeTrackedDirWorld
+    ) {
+      const tracked = worldDirToAltAz(this.stargazeTrackedDirWorld, basis);
+      this.stargazeAzDeg = tracked.azDeg;
+      this.stargazeAltDeg = Math.max(-18, Math.min(89.2, tracked.altDeg));
+    }
+
+    const sun = this.engine.bodies.find(
+      (b) => b.alive && (b.ephemerisKey === 'sun' || b.category === 'star')
+    );
+    const moon = this.engine.bodies.find(
+      (b) => b.alive && (b.ephemerisKey === 'moon' || b.category === 'moon')
+    );
+    if (sun) {
+      this.obsSunDirWorld
+        .set(sun.position.x - obsMeters.x, sun.position.y - obsMeters.y, sun.position.z - obsMeters.z)
+        .normalize();
+      const sAltAz = worldDirToAltAz(this.obsSunDirWorld, basis);
+      this.obsSunAltDeg = sAltAz.altDeg;
+      if (moon) {
+        this.obsMoonDirWorld
+          .set(
+            moon.position.x - obsMeters.x,
+            moon.position.y - obsMeters.y,
+            moon.position.z - obsMeters.z
+          )
+          .normalize();
+        const sepDeg =
+          Math.acos(THREE.MathUtils.clamp(this.obsSunDirWorld.dot(this.obsMoonDirWorld), -1, 1)) *
+          (180 / Math.PI);
+        this.obsEclipseFactor = 1.0 - THREE.MathUtils.smoothstep(sepDeg, 0.05, 0.55);
+      } else {
+        this.obsEclipseFactor = 0;
+      }
+    }
+
+    this.camera.position.set(0, 0, 0);
+    this.camera.up.set(basis.up.x, basis.up.y, basis.up.z);
+    const lookDir = altAzToWorldDir(this.stargazeAzDeg, this.stargazeAltDeg, basis);
+    this.camera.lookAt(lookDir.x * 100, lookDir.y * 100, lookDir.z * 100);
   }
 
   private updateCinematicCamera(dt: number): void {
@@ -2458,6 +2943,19 @@ export class SceneManager {
       return;
     }
 
+    if (this.cameraMode === 'stargaze') {
+      if (
+        e.button === 0 &&
+        !(this.astroPhotoActive && this.astroStacking && this.astroSettings.mountLock)
+      ) {
+        this.isDraggingStargaze = true;
+        this.stargazeSlew = null;
+        this.stargazeTrackedDirWorld = null;
+        this.lastStargazePointer.set(e.clientX, e.clientY);
+      }
+      return;
+    }
+
     if (this.cameraMode === 'cupola') {
       if (e.button === 0) {
         this.isDraggingCupola = true;
@@ -2509,6 +3007,20 @@ export class SceneManager {
       return;
     }
 
+    if (this.cameraMode === 'stargaze' && this.isDraggingStargaze) {
+      const dx = e.clientX - this.lastStargazePointer.x;
+      const dy = e.clientY - this.lastStargazePointer.y;
+      this.lastStargazePointer.set(e.clientX, e.clientY);
+      const scale = Math.max(0.06, this.camera.fov / 58);
+      this.stargazeAzDeg = ((this.stargazeAzDeg - dx * 0.22 * scale) % 360 + 360) % 360;
+      this.stargazeAltDeg = THREE.MathUtils.clamp(
+        this.stargazeAltDeg + dy * 0.18 * scale,
+        -18,
+        89.2
+      );
+      return;
+    }
+
     if (this.cameraMode === 'cupola' && this.isDraggingCupola) {
       const dx = e.clientX - this.lastCupolaPointer.x;
       const dy = e.clientY - this.lastCupolaPointer.y;
@@ -2542,6 +3054,11 @@ export class SceneManager {
 
     if (this.cameraMode === 'surface') {
       this.isDraggingSurface = false;
+      return;
+    }
+
+    if (this.cameraMode === 'stargaze') {
+      this.isDraggingStargaze = false;
       return;
     }
 
@@ -2617,6 +3134,12 @@ export class SceneManager {
           if (surfaceHit) {
             this.callbacks.onEarthSurfaceProbe?.(bodyId, surfaceHit.lat, surfaceHit.lon);
           }
+        } else if (this.observatoryActive && this.earthPickToLand) {
+          const surfaceHit = this.bodyRenderer.getEarthSurfaceHitLatLon(bodyId, this.raycaster);
+          if (surfaceHit) {
+            this.earthPickToLand = false;
+            this.callbacks.onObservatoryEarthPick?.(surfaceHit.lat, surfaceHit.lon);
+          }
         }
       } else {
         this.selectedBodyId = null;
@@ -2677,6 +3200,15 @@ export class SceneManager {
       e.preventDefault();
       if (e.deltaY < 0) this.shiftFlightGear(1);
       else if (e.deltaY > 0) this.shiftFlightGear(-1);
+    } else if (this.cameraMode === 'stargaze' && !this.astroPhotoActive) {
+      e.preventDefault();
+      this.stargazeFov = THREE.MathUtils.clamp(
+        this.stargazeFov * (e.deltaY > 0 ? 1.12 : 0.89),
+        6,
+        82
+      );
+      this.camera.fov = this.stargazeFov;
+      this.camera.updateProjectionMatrix();
     }
   };
 
@@ -2757,6 +3289,7 @@ export class SceneManager {
     this.flightKeys.clear();
     this.isDraggingFlightLook = false;
     this.isDraggingFlightRoll = false;
+    this.isDraggingStargaze = false;
     for (const b of this.engine.bodies) {
       if (b.alive && b.category === 'spacecraft' && b.propulsion) {
         b.propulsion.manualAxis = null;
@@ -2832,6 +3365,8 @@ export class SceneManager {
       this.updateWormholeTransit(dt);
     } else if (this.cameraMode === 'surface') {
       this.updateSurfaceCamera();
+    } else if (this.cameraMode === 'stargaze') {
+      this.updateStargazeCamera(dt);
     } else if (this.cameraMode === 'cupola') {
       this.updateCupolaCamera(false);
     } else if (this.cameraMode === 'cinematic') {
@@ -2857,17 +3392,23 @@ export class SceneManager {
     const camDist =
       this.cameraMode === 'surface'
         ? 0.04
-        : this.cameraMode === 'cupola'
-          ? 0.08
-          : this.cameraMode === 'flight' || this.cameraMode === 'director'
-            ? Math.max(0.25, Math.min(200, this.getNearestVisualDistance().clearance * 0.35))
-            : this.camera.position.distanceTo(this.controls.target);
+        : this.cameraMode === 'stargaze'
+          ? 1.5
+          : this.cameraMode === 'cupola'
+            ? 0.08
+            : this.cameraMode === 'flight' || this.cameraMode === 'director'
+              ? Math.max(0.25, Math.min(200, this.getNearestVisualDistance().clearance * 0.35))
+              : this.camera.position.distanceTo(this.controls.target);
     const desiredNear =
-      this.cameraMode === 'cupola'
-        ? 0.002
-        : this.cameraMode === 'flight' || this.cameraMode === 'director'
-          ? Math.max(0.004, Math.min(0.5, camDist * 0.04))
-          : THREE.MathUtils.clamp(camDist * 0.015, 0.00012, 0.05);
+      this.cameraMode === 'stargaze'
+        ? 0.02
+        : this.cameraMode === 'cupola'
+          ? 0.002
+          : this.cameraMode === 'flight' || this.cameraMode === 'director'
+            ? Math.max(0.004, Math.min(0.5, camDist * 0.04))
+            : this.neoRadarActive && this.cameraMode === 'orbit'
+              ? Math.max(0.0004, Math.min(0.015, camDist * 0.008))
+              : THREE.MathUtils.clamp(camDist * 0.015, 0.00012, 0.05);
     const desiredFar = Math.max(60000, camDist * 250);
     if (Math.abs(this.camera.near - desiredNear) / this.camera.near > 0.06) {
       this.camera.near = desiredNear;
@@ -2876,7 +3417,12 @@ export class SceneManager {
     }
 
     // Keep starfield centered on camera so stars feel infinitely far
+    this.starfield.visible = !this.observatoryActive;
     this.starfield.position.copy(this.camera.position);
+
+    this.bodyRenderer.setEphemerisSync(
+      this.engine.ephemerisLocked ? this.engine.ephemerisJd : null
+    );
 
     // 4. Sync celestial bodies, orbiting debris, galaxy stars, 3D overlays & spawn preview
     this.bodyRenderer.sync(
@@ -2890,6 +3436,34 @@ export class SceneManager {
       this.engine.cmeWaves,
       this.graphicsQuality
     );
+
+    this.realSkyRenderer.sync({
+      observatoryActive: this.observatoryActive,
+      stargazeMode: this.cameraMode === 'stargaze',
+      astroPhotoActive: this.astroPhotoActive,
+      camera: this.camera,
+      settings: this.observatorySkySettings,
+      basis: this.obsBasis,
+      sunDirWorld: this.obsSunDirWorld,
+      sunAltDeg: this.obsSunAltDeg,
+      eclipseFactor: this.obsEclipseFactor,
+      elapsedTime: this.elapsedTime,
+    });
+
+    const earthForRadar = this.observatoryActive
+      ? this.engine.bodies.find(
+          (b) => b.alive && (b.ephemerisKey === 'earth' || b.name.includes('地球'))
+        )
+      : undefined;
+    const earthRadarVis = earthForRadar ? this.bodyRenderer.getVisual(earthForRadar.id) : undefined;
+    this.neoRadarRenderer.sync({
+      active: this.observatoryActive && this.neoRadarActive && this.cameraMode === 'orbit' && !this.astroPhotoActive,
+      neo: this.neoRadarTarget,
+      earthRenderedPos: earthRadarVis ? earthRadarVis.renderedPos : null,
+      ephemerisJd: this.engine.ephemerisJd,
+      camera: this.camera,
+      elapsedTime: this.elapsedTime,
+    });
 
     // Keep focused spacecraft dead-center when playable-scale lift offsets it radially from parent planet
     if (this.cameraMode === 'orbit' && this.focusBodyId) {
@@ -3055,6 +3629,52 @@ export class SceneManager {
       } else if (this.lastProjectedEarthMarkers) {
         this.lastProjectedEarthMarkers = false;
         this.callbacks.onEarthMarkersUpdate?.([]);
+      }
+
+      if (this.observatoryActive && this.cameraMode === 'stargaze' && !this.astroPhotoActive) {
+        const w = this.container.clientWidth || window.innerWidth;
+        const h = this.container.clientHeight || window.innerHeight;
+        const skyLabels = this.realSkyRenderer.projectSkyLabels(
+          this.camera,
+          w,
+          h,
+          this.observatorySkySettings,
+          this.obsBasis,
+          this.obsSunAltDeg,
+          this.obsEclipseFactor
+        );
+        this.lastSkyLabelsNonEmpty = skyLabels.length > 0;
+        this.callbacks.onSkyLabelsUpdate?.(skyLabels);
+      } else if (this.lastSkyLabelsNonEmpty) {
+        this.lastSkyLabelsNonEmpty = false;
+        this.callbacks.onSkyLabelsUpdate?.([]);
+      }
+
+      if (
+        this.observatoryActive &&
+        this.neoRadarActive &&
+        this.cameraMode === 'orbit' &&
+        !this.astroPhotoActive
+      ) {
+        const w = this.container.clientWidth || window.innerWidth;
+        const h = this.container.clientHeight || window.innerHeight;
+        const eBody = this.engine.bodies.find(
+          (b) => b.alive && (b.ephemerisKey === 'earth' || b.name.includes('地球'))
+        );
+        const eVis = eBody ? this.bodyRenderer.getVisual(eBody.id) : undefined;
+        const rLabels = this.neoRadarRenderer.projectRadarLabels(
+          this.camera,
+          w,
+          h,
+          this.neoRadarTarget,
+          eVis ? eVis.renderedPos : null,
+          this.engine.ephemerisJd
+        );
+        this.lastRadarLabelsNonEmpty = rLabels.length > 0;
+        this.callbacks.onRadarLabelsUpdate?.(rLabels);
+      } else if (this.lastRadarLabelsNonEmpty) {
+        this.lastRadarLabelsNonEmpty = false;
+        this.callbacks.onRadarLabelsUpdate?.([]);
       }
     }
 
@@ -3282,6 +3902,9 @@ export class SceneManager {
           this.astroPhotoPipeline.getStatus(this.astroSettings, true, false)
         );
       }
+      if (this.observatoryActive) {
+        this.emitObservatoryTelemetryNow();
+      }
     }
   };
 
@@ -3309,6 +3932,8 @@ export class SceneManager {
     this.spacetimeGrid.dispose();
     this.scienceOverlays.dispose();
     this.orbitOverlayRenderer.dispose();
+    this.realSkyRenderer.dispose();
+    this.neoRadarRenderer.dispose();
     this.wormholeTunnelFx.dispose();
     this.craftEnvRT?.dispose();
     this.controls.dispose();

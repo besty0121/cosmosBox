@@ -194,7 +194,7 @@ export type WormholeDestinationId =
 
 export type LaunchMode = 'orbit' | 'slingshot' | 'stationary';
 
-export type CameraMode = 'orbit' | 'surface' | 'cinematic' | 'flight' | 'director' | 'cupola';
+export type CameraMode = 'orbit' | 'surface' | 'cinematic' | 'flight' | 'director' | 'cupola' | 'stargaze';
 
 export interface CelestialBody {
   id: string;
@@ -302,6 +302,8 @@ export interface CelestialBody {
   trail: Vec3[];
   /** Optional parent body id hint for orbital telemetry */
   parentId?: string;
+  /** Optional JPL analytic ephemeris solver key ('mercury'..'pluto','moon','halley','apophis') */
+  ephemerisKey?: string;
   alive: boolean;
 }
 
@@ -763,4 +765,105 @@ export interface LiveEarthVisualConfig {
   showPrecipRadar: boolean;
   showEvents: boolean;
   lightningEnabled: boolean;
+}
+
+export type ObservatoryTab = 'ephemeris' | 'stargaze' | 'neo' | 'spaceweather';
+
+export interface ObservatorySkySettings {
+  showAtmosphere: boolean;
+  showConstellations: boolean;
+  showStarLabels: boolean;
+  showMessier: boolean;
+  showHorizonGrid: boolean;
+  showEquatorialGrid: boolean;
+  showEcliptic: boolean;
+  bortleScale: number;
+}
+
+export interface ObservatoryTelemetry {
+  ephemerisJd: number;
+  utcIso: string;
+  ephemerisLocked: boolean;
+  latDeg: number;
+  lonDeg: number;
+  locationName: string;
+  azDeg: number;
+  altDeg: number;
+  fovDeg: number;
+  sunAltDeg: number;
+  sunAzDeg: number;
+  moonPhasePct: number;
+  earthPickToLand: boolean;
+}
+
+export interface SkyTargetOption {
+  id: string;
+  kind: 'planet' | 'star' | 'messier';
+  label: string;
+  subtitle: string;
+  raDeg?: number;
+  decDeg?: number;
+  bodyId?: string;
+  mag?: number;
+}
+
+export interface SkyScreenLabel {
+  id: string;
+  kind: 'constellation' | 'star' | 'messier' | 'compass' | 'radar';
+  title: string;
+  subtitle?: string;
+  x: number;
+  y: number;
+  color: string;
+  opacity: number;
+}
+
+export interface NeoCloseApproach {
+  des: string;
+  name: string;
+  closeApproachJd: number;
+  closeApproachUtc: string;
+  distAu: number;
+  distKm: number;
+  distLd: number;
+  vRelKmS: number;
+  hMag: number;
+  diameterM: number;
+  isPha: boolean;
+  inclinationDeg: number;
+  nodeDeg: number;
+  argPeriDeg: number;
+  isFeatured?: boolean;
+}
+
+export interface NeoRadarState {
+  loading: boolean;
+  source: 'idle' | 'live' | 'fallback';
+  lastUpdatedIso: string | null;
+  items: NeoCloseApproach[];
+  selectedDes: string | null;
+  radarActive: boolean;
+}
+
+export type SdoChannel = '0171' | '0304' | 'HMIIF';
+
+export interface SolarWeatherTelemetry {
+  loading: boolean;
+  source: 'idle' | 'live' | 'fallback';
+  observedAtIso: string | null;
+  windSpeedKmS: number | null;
+  btNt: number | null;
+  bzNt: number | null;
+  kpIndex: number | null;
+  xrayFluxWm2: number | null;
+  flareClass: string;
+  flareBand: 'A' | 'B' | 'C' | 'M' | 'X';
+  xrayHistoryFlux: number[];
+  rScale: number;
+  sScale: number;
+  gScale: number;
+  sunActivityIndex: number;
+  sdoChannel: SdoChannel;
+  sdo3dEnabled: boolean;
+  sdo3dLoading: boolean;
 }

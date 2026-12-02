@@ -107,6 +107,9 @@ export function createStarMaterial(body: CelestialBody, textures: PlanetTextures
       uTime: { value: 0 },
       uSeed: { value: body.seed },
       uSunMap: { value: textures.sun },
+      uSdoMap: { value: textures.sun },
+      uSdoMode: { value: 0 },
+      uSdoFrontDirLocal: { value: new THREE.Vector3(0, 0, 1) },
       uColorPrimary: { value: new THREE.Color(body.color) },
       uColorSecondary: { value: new THREE.Color(body.secondaryColor) },
       uTemperature: { value: body.temperature },
@@ -119,6 +122,9 @@ export function createStarMaterial(body: CelestialBody, textures: PlanetTextures
       uniform float uTime;
       uniform float uSeed;
       uniform sampler2D uSunMap;
+      uniform sampler2D uSdoMap;
+      uniform float uSdoMode;
+      uniform vec3 uSdoFrontDirLocal;
       uniform vec3 uColorPrimary;
       uniform vec3 uColorSecondary;
       uniform float uTemperature;
@@ -131,16 +137,25 @@ export function createStarMaterial(body: CelestialBody, textures: PlanetTextures
       varying vec3 vWorldPos;
       varying vec3 vLocalPos;
 
+      vec3 sampleSunTriplanar(sampler2D mapTex, vec3 n, float scale, vec2 shift) {
+        vec3 w = pow(abs(n), vec3(4.0));
+        w /= max(w.x + w.y + w.z, 1e-5);
+        vec3 tx = texture2D(mapTex, n.zy * scale + shift).rgb;
+        vec3 ty = texture2D(mapTex, n.xz * scale + shift + vec2(0.31, 0.17)).rgb;
+        vec3 tz = texture2D(mapTex, n.xy * scale + shift + vec2(0.67, 0.43)).rgb;
+        return tx * w.x + ty * w.y + tz * w.z;
+      }
+
       void main() {
         vec3 N = normalize(vNormalWorld);
         vec3 V = normalize(cameraPosition - vWorldPos);
         float mu = max(dot(N, V), 0.0);
 
-        // Seamless spherical triplanar-blended UV flow eliminates equirectangular pole pinching
+        // Seamless spherical triplanar sampling eliminates equirectangular pole pinching & wrap seams
         vec3 q = normalize(vLocalPos);
-        vec2 flowSampleA = texture2D(uSunMap, vUv * 1.4 + vec2(uTime * 0.0025, -uTime * 0.0018)).rg - 0.5;
-        vec2 flowSampleB = texture2D(uSunMap, vUv * 2.8 + vec2(-uTime * 0.0032, uTime * 0.0022)).rg - 0.5;
-        vec2 warp = (flowSampleA * 0.022 + flowSampleB * 0.011);
+        vec2 flowSampleA = sampleSunTriplanar(uSunMap, q, 0.85, vec2(uTime * 0.0025, -uTime * 0.0018)).rg - 0.5;
+        vec2 flowSampleB = sampleSunTriplanar(uSunMap, q, 1.7, vec2(-uTime * 0.0032, uTime * 0.0022)).rg - 0.5;
+        vec2 warp = (flowSampleA * 0.032 + flowSampleB * 0.016);
 
         // Real CME Eruption Surface Coupling: Strictly OUTWARD-expanding Moreton / EUV Solar Tsunami Shockwave!
         vec3 fDir = normalize(uFlareDirLocal);
@@ -161,9 +176,9 @@ export function createStarMaterial(body: CelestialBody, textures: PlanetTextures
         float phase2 = fract(phase1 + 0.5);
         float blend = abs(2.0 * phase1 - 1.0);
 
-        vec3 s1 = texture2D(uSunMap, vUv + warp * phase1 + vec2(uSeed * 0.013, 0.0)).rgb;
-        vec3 s2 = texture2D(uSunMap, vUv + warp * phase2 + vec2(uSeed * 0.013 + 0.37, 0.19)).rgb;
-        vec3 detail = texture2D(uSunMap, vUv * 2.6 - warp * 1.4 + vec2(uTime * 0.003, -uTime * 0.002)).rgb;
+        vec3 s1 = sampleSunTriplanar(uSunMap, q, 0.72, warp * phase1 + vec2(uSeed * 0.013, 0.0));
+        vec3 s2 = sampleSunTriplanar(uSunMap, q, 0.72, warp * phase2 + vec2(uSeed * 0.013 + 0.37, 0.19));
+        vec3 detail = sampleSunTriplanar(uSunMap, q, 1.85, -warp * 1.4 + vec2(uTime * 0.003, -uTime * 0.002));
 
         vec3 baseTex = mix(s1, s2, blend);
         float lumBase = dot(baseTex, vec3(0.299, 0.587, 0.114));
@@ -198,6 +213,66 @@ export function createStarMaterial(body: CelestialBody, textures: PlanetTextures
         col = mix(col, darkPore * 0.42, darkFilament * 0.55);
         col += mix(uColorPrimary, vec3(1.0, 0.94, 0.72), 0.5) * activePlage * 0.32;
 
+        float limbFactor = limbDark * 1.15;
+        vec3 rimTint = mix(uColorSecondary, vec3(1.0, 0.22, 0.04), 0.65);
+        float rimStrength = 0.85 + moretonWave * 1.15;
+
+        // Live NASA SDO solar disc orthographic projection onto Earth-facing hemisphere
+        if (uSdoMode >= 0.5) {
+          vec3 sFront = normalize(uSdoFrontDirLocal);
+          vec3 sUpRef = abs(sFront.y) < 0.96 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+          vec3 sRight = normalize(cross(sUpRef, sFront));
+          vec3 sUp = normalize(cross(sFront, sRight));
+
+          float sdoX = dot(q, sRight);
+          float sdoY = dot(q, sUp);
+          float sdoZ = dot(q, sFront);
+
+          float rDisc = uSdoMode < 1.5 ? 0.394 : (uSdoMode < 2.5 ? 0.390 : 0.454);
+          vec2 xy = vec2(sdoX, sdoY);
+          float xyLen = length(xy);
+          vec2 safeXy = xyLen > 0.995 ? (xy / xyLen) * 0.995 : xy;
+          vec2 discUv = clamp(vec2(0.5) + safeXy * rDisc + warp * 0.045, vec2(0.02), vec2(0.98));
+          vec3 sdoRaw = texture2D(uSdoMap, discUv).rgb;
+
+          vec3 sdoCol;
+          vec3 farCol;
+          if (uSdoMode < 1.5) {
+            // Mode 1: AIA 171A Golden EUV Corona (linear sRGB texture decoded by GPU)
+            sdoCol = max(sdoRaw, vec3(0.0)) * 1.14;
+            farCol = mix(vec3(0.04, 0.015, 0.001), vec3(0.36, 0.17, 0.012), smoothstep(0.0, 0.52, cells));
+            farCol = mix(farCol, vec3(0.92, 0.64, 0.08), smoothstep(0.52, 0.96, cells));
+            farCol = mix(farCol, vec3(0.025, 0.009, 0.001), darkFilament * 0.45);
+            farCol += vec3(0.95, 0.72, 0.14) * activePlage * 0.35;
+            limbFactor = 0.86 + 0.18 * pow(mu, 0.45) + 0.10 * pow(1.0 - mu, 2.4);
+            rimTint = vec3(1.0, 0.68, 0.14);
+          } else if (uSdoMode < 2.5) {
+            // Mode 2: AIA 304A Crimson Chromosphere & Prominences
+            sdoCol = max(sdoRaw, vec3(0.0)) * 1.38;
+            farCol = mix(vec3(0.03, 0.003, 0.0005), vec3(0.34, 0.035, 0.003), smoothstep(0.0, 0.52, cells));
+            farCol = mix(farCol, vec3(0.95, 0.24, 0.02), smoothstep(0.52, 0.96, cells));
+            farCol = mix(farCol, vec3(0.015, 0.002, 0.0003), darkFilament * 0.52);
+            farCol += vec3(1.05, 0.32, 0.04) * activePlage * 0.35;
+            limbFactor = 0.88 + 0.18 * pow(mu, 0.45) + 0.10 * pow(1.0 - mu, 2.5);
+            rimTint = vec3(1.0, 0.18, 0.025);
+          } else {
+            // Mode 3: HMI Visible Photosphere Sunspots (deepen genuine sunspot umbra/penumbra cleanly)
+            float sdoLum = dot(max(sdoRaw, vec3(0.0)), vec3(0.299, 0.587, 0.114));
+            float spotDeepen = mix(0.42, 1.0, smoothstep(0.10, 0.52, sdoLum));
+            sdoCol = max(sdoRaw, vec3(0.0)) * 0.90 * spotDeepen;
+            farCol = mix(vec3(0.20, 0.06, 0.008), vec3(0.76, 0.38, 0.06), smoothstep(0.0, 0.50, cells));
+            farCol = mix(farCol, vec3(0.94, 0.56, 0.11), smoothstep(0.50, 0.96, cells));
+            farCol = mix(farCol, vec3(0.14, 0.04, 0.005), sunspotPenumbra * 0.48);
+            farCol = mix(farCol, vec3(0.03, 0.008, 0.001), sunspotUmbra * 0.80);
+            limbFactor = 0.26 + 0.74 * pow(mu, 0.62);
+            rimTint = vec3(1.0, 0.42, 0.09);
+          }
+
+          float frontMask = smoothstep(-0.14, 0.22, sdoZ);
+          col = mix(farCol, sdoCol, frontMask);
+          rimStrength = 0.65 + moretonWave * 1.1;
+        }
+
         // Sinuous Two-Ribbon X-Class Solar Flare embedded inside boiling granulation + Moreton Tsunami Crest!
         if (uFlarePower > 0.004) {
           vec3 refUp = abs(fDir.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
@@ -218,8 +293,7 @@ export function createStarMaterial(body: CelestialBody, textures: PlanetTextures
         }
 
         // Subtle ruby-orange chromosphere glow ONLY at the razor-thin silhouette edge
-        vec3 hAlphaCrimson = mix(uColorSecondary, vec3(1.0, 0.22, 0.04), 0.65);
-        vec3 finalCol = col * limbDark * 1.15 + hAlphaCrimson * thinChromoRim * (0.85 + moretonWave * 1.15);
+        vec3 finalCol = col * limbFactor + rimTint * thinChromoRim * rimStrength;
 
         gl_FragColor = vec4(finalCol, 1.0);
       }
@@ -425,6 +499,7 @@ export function createSolarCoronaMaterial(
       uFlarePower: { value: 0 },
       uFlareAge: { value: 0 },
       uEruptScroll: { value: 0 },
+      uActivityBoost: { value: 0 },
     },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
@@ -442,6 +517,7 @@ export function createSolarCoronaMaterial(
       uniform float uFlarePower;
       uniform float uFlareAge;
       uniform float uEruptScroll;
+      uniform float uActivityBoost;
       varying vec2 vUv;
 
       const float PI = 3.14159265359;
@@ -452,9 +528,9 @@ export function createSolarCoronaMaterial(
         if (r2 > 1.0) discard;
         float r = sqrt(r2);
 
-        // Corona quad scale = 4.8 * R_sun -> solar limb sits at r_limb = 1.0 / 2.4 ≈ 0.416
-        const float R_LIMB = 0.416;
-        if (r < R_LIMB * 0.94) discard;
+        // Corona quad scale = 4.8 * R_sun -> true limb at 0.4167; tuck inner taper to 0.402 behind depth-tested Sun sphere
+        const float R_LIMB = 0.402;
+        if (r < R_LIMB * 0.86) discard;
 
         float ang = atan(p.y, p.x);
         float uAng = ang / (2.0 * PI) + 0.5;
@@ -464,25 +540,27 @@ export function createSolarCoronaMaterial(
         vec2 fDir2 = fMag > 0.01 ? (uFlareDir2D / fMag) : vec2(1.0, 0.0);
         float azAlign = mix(0.42, pow(max(0.0, dot(p / max(0.001, r), fDir2)), 4.2), smoothstep(0.15, 0.65, fMag));
         float eruptEnv = uFlarePower * smoothstep(0.98, 0.15, uFlareAge);
+        float actBoost = 1.0 + clamp(uActivityBoost, 0.0, 1.5) * 0.35;
 
-        // 1. Fine flickering chromospheric spicules (cumulative NEVER-RESETTING uEruptScroll -> ZERO A->B snap!)
+        // 1. Fine flickering chromospheric spicules (integer angular harmonics prevent wrap seam at -X!)
         float spiculeTex = dot(texture2D(uSunMap, vec2(uAng * 7.0 + uSeed * 0.1, r * 6.0 - uTime * 0.08 - uEruptScroll * 0.85)).rgb, vec3(0.3, 0.59, 0.11));
         float spiculeDist = max(0.0, r - R_LIMB);
-        float spiculeHeight = 0.022 + spiculeTex * 0.032 + 0.042 * azAlign * eruptEnv;
-        float spicules = smoothstep(spiculeHeight, 0.0, spiculeDist) * smoothstep(R_LIMB * 0.94, R_LIMB * 1.005, r) * (0.45 + 0.85 * spiculeTex + 0.65 * azAlign * eruptEnv);
+        float spiculeHeight = 0.024 + spiculeTex * 0.032 + 0.042 * azAlign * eruptEnv;
+        float spicules = smoothstep(spiculeHeight, 0.0, spiculeDist) * smoothstep(R_LIMB * 0.88, R_LIMB * 1.00, r) * (0.45 + 0.85 * spiculeTex + 0.65 * azAlign * eruptEnv);
 
-        // 2. Asymmetric helmet-streamer solar corona + STRICTLY OUTWARD sweeping CME coronal blast wave!
-        float streamTex1 = dot(texture2D(uSunMap, vec2(uAng * 1.6 + uSeed * 0.23, r * 0.55 - uTime * 0.014 - uEruptScroll * 0.34)).rgb, vec3(0.3, 0.59, 0.11));
-        float streamTex2 = dot(texture2D(uSunMap, vec2(uAng * 3.8 - uSeed * 0.17, r * 0.95 - uTime * 0.024 - uEruptScroll * 0.52)).rgb, vec3(0.3, 0.59, 0.11));
+        // 2. Asymmetric helmet-streamer solar corona (integer angular cycles eliminate atan seam at p.y=0, p.x<0!)
+        float streamTex1 = dot(texture2D(uSunMap, vec2(uAng * 2.0 + uSeed * 0.23, r * 0.55 - uTime * 0.014 - uEruptScroll * 0.34)).rgb, vec3(0.3, 0.59, 0.11));
+        float streamTex2 = dot(texture2D(uSunMap, vec2(uAng * 4.0 - uSeed * 0.17, r * 0.95 - uTime * 0.024 - uEruptScroll * 0.52)).rgb, vec3(0.3, 0.59, 0.11));
         float dipoleBias = 0.65 + 0.35 * cos(ang * 2.0 + 0.4 + uSeed); // equatorial streamer belt
-        float streamers = (0.42 + 0.72 * streamTex1 * streamTex2) * dipoleBias;
+        float streamers = (0.42 + 0.72 * streamTex1 * streamTex2) * dipoleBias * actBoost;
 
         float distOut = max(0.0, r - R_LIMB);
         float blastWave = exp(-pow((distOut - (0.03 + uFlareAge * 0.42)) / 0.11, 2.0)) * azAlign * eruptEnv * (0.55 + 0.85 * streamTex1);
-        float innerCorona = exp(-distOut * 9.5) * (0.48 + 0.52 * streamers + 0.55 * azAlign * eruptEnv);
-        float outerCorona = exp(-distOut * 3.8) * streamers * 0.26 + blastWave * 0.58;
+        float innerCorona = exp(-distOut * 9.5) * (0.48 + 0.52 * streamers + 0.55 * azAlign * eruptEnv) * actBoost;
+        float outerFalloff = mix(3.8, 2.75, clamp(uActivityBoost * 0.6, 0.0, 1.0));
+        float outerCorona = exp(-distOut * outerFalloff) * streamers * 0.28 + blastWave * 0.58;
         float outerFade = smoothstep(0.98, 0.42, r);
-        float limbMask = smoothstep(R_LIMB * 0.95, R_LIMB * 1.03, r);
+        float limbMask = smoothstep(R_LIMB * 0.86, R_LIMB * 1.00, r);
 
         vec3 spiculeCol = mix(vec3(1.0, 0.28, 0.06), uColor, 0.35) * spicules * 1.25;
         vec3 coronaCol = mix(uColor, vec3(1.0, 0.93, 0.82), clamp(innerCorona * 0.65 + blastWave * 0.5, 0.0, 1.0)) * (innerCorona + outerCorona) * outerFade * limbMask * 1.05;

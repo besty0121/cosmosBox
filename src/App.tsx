@@ -27,6 +27,8 @@ import { BottomDock } from './ui/BottomDock';
 import { DirectorPanel } from './ui/DirectorPanel';
 import { InspectorPanel } from './ui/InspectorPanel';
 import { LiveEarthOverlay } from './ui/LiveEarthOverlay';
+import { ObservatoryPanel } from './ui/ObservatoryPanel';
+import { ObservatorySkyLabels } from './ui/ObservatorySkyLabels';
 import { SaveLoadModal } from './ui/SaveLoadModal';
 import { SpacecraftHudOverlay } from './ui/SpacecraftHudOverlay';
 import { TopBar } from './ui/TopBar';
@@ -60,6 +62,9 @@ export function App() {
   const toggleDirectorPause = useCosmosStore((s) => s.toggleDirectorPause);
   const stopRecording = useCosmosStore((s) => s.stopRecording);
   const setAstroPhotoActive = useCosmosStore((s) => s.setAstroPhotoActive);
+  const openGroundAstroPhoto = useCosmosStore((s) => s.openGroundAstroPhoto);
+  const observatoryTelemetry = useCosmosStore((s) => s.observatoryTelemetry);
+  const observatoryActive = useCosmosStore((s) => s.observatoryActive);
   const exportAstroPhoto = useCosmosStore((s) => s.exportAstroPhoto);
   const exitSpecialCameraMode = useCosmosStore((s) => s.exitSpecialCameraMode);
 
@@ -177,6 +182,18 @@ export function App() {
       onSpacecraftHudTick: (hud, summary, markers, mission) => {
         useCosmosStore.getState().syncSpacecraftHud(hud, summary, markers, mission);
       },
+      onObservatoryTelemetry: (telemetry) => {
+        useCosmosStore.getState().setObservatoryTelemetry(telemetry);
+      },
+      onSkyLabelsUpdate: (labels) => {
+        useCosmosStore.getState().setSkyLabels(labels);
+      },
+      onRadarLabelsUpdate: (labels) => {
+        useCosmosStore.getState().setRadarLabels(labels);
+      },
+      onObservatoryEarthPick: (lat, lon) => {
+        useCosmosStore.getState().handleObservatoryEarthPicked(lat, lon);
+      },
     });
 
     useCosmosStore.getState().attachRuntime(engine, sceneManager);
@@ -273,8 +290,10 @@ export function App() {
       {hudVisible ? (
         <div className="hud-layer">
           <BodyLabelsOverlay />
+          <ObservatorySkyLabels />
           <LiveEarthOverlay />
           <SpacecraftHudOverlay />
+          <ObservatoryPanel />
           <TopBar />
           <BodyListDrawer />
           <DirectorPanel />
@@ -382,6 +401,38 @@ export function App() {
               >
                 <Square size={11} />
                 停止并保存
+              </button>
+            </div>
+          )}
+
+          {!recordingActive && cameraMode === 'stargaze' && !astroPhotoActive && (
+            <div className="glass-panel camera-mode-banner">
+              <Compass size={15} color="#5ce1ff" />
+              <span>
+                地面观星：<strong>{cameraTargetName}</strong> ·{' '}
+                <span className="mono">
+                  Az {observatoryTelemetry ? observatoryTelemetry.azDeg.toFixed(0) : '180'}° · Alt{' '}
+                  {observatoryTelemetry ? observatoryTelemetry.altDeg.toFixed(1) : '28.0'}°
+                </span>
+              </span>
+              {observatoryActive && (
+                <button
+                  className="hud-btn"
+                  style={{ height: 26, fontSize: 11.5 }}
+                  onClick={openGroundAstroPhoto}
+                  title="切入地面天文望远镜摄影与长曝堆栈 (T)"
+                >
+                  <Telescope size={12} />
+                  天文摄影
+                </button>
+              )}
+              <button
+                className="hud-btn amber active"
+                style={{ height: 26, fontSize: 11.5 }}
+                onClick={exitSpecialCameraMode}
+              >
+                <X size={12} />
+                返回轨道 (Esc)
               </button>
             </div>
           )}

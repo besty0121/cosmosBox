@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { AU, L_SUN, M_SUN, METERS_TO_SCENE, R_EARTH, R_SUN } from '../physics/constants';
+import { computeGMSTDeg, DEG2RAD, OBLIQUITY_J2000_RAD } from '../physics/ephemeris';
 import {
   computeLiveEarthOrientation,
   DEFAULT_LIVE_EARTH_CONFIG,
@@ -15,6 +16,7 @@ import {
   LiveEarthScreenMarker,
   LiveEarthVisualConfig,
   ScaleMode,
+  SdoChannel,
   Vec3,
 } from '../types/cosmos';
 import { LiveEarthLayers } from './LiveEarthLayers';
@@ -733,7 +735,9 @@ export interface BodyVisual {
 export function computeVisualRadius(
   body: CelestialBody,
   scaleMode: ScaleMode,
-  cameraDistToBody: number
+  cameraDistToBody: number,
+  stargazeMode = false,
+  cameraFovDeg = 48
 ): number {
   if (body.galaxyType === 'andromeda') return 13.5;
   if (body.galaxyType === 'dwarf_elliptical_compact') return 2.4;
@@ -748,6 +752,27 @@ export function computeVisualRadius(
     return THREE.MathUtils.clamp(cameraDistToBody * factor, 0.00045, maxR);
   }
   const realRadius = Math.max(body.radius * METERS_TO_SCENE, 0.00015);
+  if (stargazeMode) {
+    // True angular diameter (~0.52 deg) for Sun & Moon so eclipses & lunar phases are optically exact
+    if (
+      body.ephemerisKey === 'sun' ||
+      body.ephemerisKey === 'moon' ||
+      body.category === 'star' ||
+      body.category === 'moon'
+    ) {
+      return realRadius;
+    }
+    // Naked-eye star-like apparent floor at wide FOV that shrinks smoothly to true size in telephoto/astro zoom
+    const wideBlend = THREE.MathUtils.smoothstep(cameraFovDeg, 2.5, 24.0);
+    const magBoost =
+      body.category === 'comet' || body.category === 'asteroid'
+        ? 0.0008
+        : body.ephemerisKey === 'venus' || body.ephemerisKey === 'jupiter'
+          ? 0.0017
+          : 0.00125;
+    const nakedEyeRadius = Math.max(realRadius, cameraDistToBody * magBoost);
+    return THREE.MathUtils.lerp(realRadius, nakedEyeRadius, wideBlend);
+  }
   if (body.isWormhole) {
     return scaleMode === 'real' ? Math.max(realRadius, 1.2) : 2.35;
   }
@@ -818,6 +843,14 @@ export class BodyRenderer {
   private liveQuakes: LiveEarthQuake[] = [];
   private hiddenCupolaNoradId: number | null = null;
   private earthProbeCoords: { lat: number; lon: number } | null = null;
+  private ephemerisJd: number | null = null;
+  private hiddenBodyId: string | null = null;
+  private stargazeMode = false;
+  private solarActivityBoost = 0;
+  private liveSdoSunTex: THREE.Texture | null = null;
+  private liveSdoChannel: SdoChannel = '0171';
+  private liveSdo3dEnabled = false;
+  private xAxis = new THREE.Vector3(1, 0, 0);
   private tempSunDir = new THREE.Vector3();
   private tempLocalHit = new THREE.Vector3();
   private tempWorldOut = new THREE.Vector3();
@@ -923,6 +956,32 @@ export class BodyRenderer {
 
   public setLiveEarthConfig(config: LiveEarthVisualConfig): void {
     this.liveEarthConfig = { ...config };
+  }
+
+  public setEphemerisSync(jd: number | null): void {
+    this.ephemerisJd = jd;
+  }
+
+  public setHiddenBodyId(bodyId: string | null): void {
+    this.hiddenBodyId = bodyId;
+  }
+
+  public setStargazeMode(active: boolean): void {
+    this.stargazeMode = active;
+  }
+
+  public setSolarActivityBoost(boost: number): void {
+    this.solarActivityBoost = THREE.MathUtils.clamp(boost, 0, 1.5);
+  }
+
+  public setLiveSdoSun(
+    tex: THREE.Texture | null,
+    channel: SdoChannel,
+    enabled: boolean
+  ): void {
+    this.liveSdoSunTex = tex;
+    this.liveSdoChannel = channel;
+    this.liveSdo3dEnabled = enabled && Boolean(tex);
   }
 
   public setLiveEarthTextures(bundle: {
@@ -1240,10 +1299,18 @@ export class BodyRenderer {
 
     let starCount = 0;
     let hasSpacecraft = false;
+    let sdoEarthBody: CelestialBody | null = null;
     for (let i = 0; i < bodies.length; i++) {
       const b = bodies[i];
       if (!b.alive) continue;
       if (b.category === 'spacecraft') hasSpacecraft = true;
+      if (
+        this.liveSdo3dEnabled &&
+        !sdoEarthBody &&
+        (b.ephemerisKey === 'earth' || b.name.includes('地球'))
+      ) {
+        sdoEarthBody = b;
+      }
       this.bodyLookup.set(b.id, b);
       if (b.category === 'star' && starCount < MAX_STAR_LIGHTS) {
         this.starPosPool[starCount].set(
@@ -1291,10 +1358,16 @@ export class BodyRenderer {
       );
 
       const camDist = camera.position.distanceTo(vis.renderedPos);
-      vis.renderedRadius = computeVisualRadius(body, scaleMode, camDist);
+      vis.renderedRadius = computeVisualRadius(
+        body,
+        scaleMode,
+        camDist,
+        this.stargazeMode,
+        camera.fov
+      );
     }
 
-    if (scaleMode === 'playable') {
+    if (scaleMode === 'playable' && !this.stargazeMode) {
       for (const body of bodies) {
         if (!body.alive) continue;
         const vis = this.visuals.get(body.id);
@@ -1311,7 +1384,9 @@ export class BodyRenderer {
           vis.renderedRadius = computeVisualRadius(
             body,
             scaleMode,
-            camera.position.distanceTo(vis.renderedPos)
+            camera.position.distanceTo(vis.renderedPos),
+            this.stargazeMode,
+            camera.fov
           );
           continue;
         }
@@ -1379,6 +1454,12 @@ export class BodyRenderer {
       }
 
       vis.root.position.copy(vis.renderedPos);
+      const isHidden = body.id === this.hiddenBodyId;
+      vis.root.visible = !isHidden;
+      if (isHidden) {
+        vis.trailLine.visible = false;
+        continue;
+      }
 
       const r = vis.renderedRadius;
       vis.surfaceMesh.scale.setScalar(r);
@@ -1390,6 +1471,9 @@ export class BodyRenderer {
           const { tiltQuat, rotY } = computeLiveEarthOrientation(new Date(), this.tempSunDir);
           vis.tiltGroup.quaternion.copy(tiltQuat);
           earthRotY = rotY;
+        } else if (this.ephemerisJd !== null) {
+          vis.tiltGroup.quaternion.setFromAxisAngle(this.xAxis, -OBLIQUITY_J2000_RAD);
+          earthRotY = computeGMSTDeg(this.ephemerisJd) * DEG2RAD;
         } else {
           vis.tiltGroup.quaternion.identity();
           vis.tiltGroup.rotation.z = body.axialTilt;
@@ -1645,13 +1729,32 @@ export class BodyRenderer {
         flareDirWorld.copy(vis.lastFlareDirWorld);
       }
 
+      const isPrimarySun =
+        body.category === 'star' && (body.ephemerisKey === 'sun' || body.name.includes('太阳'));
+      const sdoActiveForThisBody =
+        isPrimarySun && this.liveSdo3dEnabled && Boolean(this.liveSdoSunTex);
+
       if (vis.coronaMesh) {
         const coronaScale = r * (body.category === 'neutron_star' ? 4.4 : 4.8);
         vis.coronaMesh.scale.set(coronaScale, coronaScale, 1);
         vis.coronaMesh.quaternion.copy(camera.quaternion);
         const cMat = vis.coronaMesh.material as THREE.ShaderMaterial;
         cMat.uniforms.uTime.value = elapsedTime;
-        cMat.uniforms.uColor.value.set(body.atmosphereColor || body.color);
+        if (sdoActiveForThisBody) {
+          cMat.uniforms.uColor.value.set(
+            this.liveSdoChannel === '0171'
+              ? '#ffb840'
+              : this.liveSdoChannel === '0304'
+                ? '#ff4818'
+                : '#ffd07a'
+          );
+        } else {
+          cMat.uniforms.uColor.value.set(body.atmosphereColor || body.color);
+        }
+        if (cMat.uniforms.uActivityBoost) {
+          cMat.uniforms.uActivityBoost.value =
+            body.category === 'star' ? this.solarActivityBoost : 0.0;
+        }
         if (cMat.uniforms.uFlarePower) {
           cMat.uniforms.uFlarePower.value = vis.smoothFlarePower;
           cMat.uniforms.uFlareAge.value = starFlareAge;
@@ -2081,6 +2184,32 @@ export class BodyRenderer {
         if (u.uBodyWorldPos) u.uBodyWorldPos.value.copy(vis.renderedPos);
         if (u.uBodyRadius) u.uBodyRadius.value = r;
         if (u.uRingNormal) u.uRingNormal.value.copy(this.tempNormal);
+        if (u.uSdoMode) {
+          if (sdoActiveForThisBody && this.liveSdoSunTex) {
+            u.uSdoMap.value = this.liveSdoSunTex;
+            u.uSdoMode.value =
+              this.liveSdoChannel === '0171' ? 1.0 : this.liveSdoChannel === '0304' ? 2.0 : 3.0;
+            if (sdoEarthBody) {
+              this.tempSunDir
+                .set(
+                  sdoEarthBody.position.x - body.position.x,
+                  sdoEarthBody.position.y - body.position.y,
+                  sdoEarthBody.position.z - body.position.z
+                )
+                .normalize();
+            } else {
+              this.tempSunDir.set(0, 0, 1);
+            }
+            vis.surfaceMesh.updateMatrixWorld(true);
+            vis.surfaceMesh.getWorldQuaternion(this.tempInvQuat);
+            this.tempInvQuat.invert();
+            this.tempOffset.copy(this.tempSunDir).applyQuaternion(this.tempInvQuat).normalize();
+            u.uSdoFrontDirLocal.value.copy(this.tempOffset);
+          } else {
+            u.uSdoMode.value = 0.0;
+            u.uSdoMap.value = this.textures.sun;
+          }
+        }
         if (u.uFlarePower) {
           u.uFlarePower.value = vis.smoothFlarePower ?? 0;
           u.uFlareAge.value = starFlareAge;
@@ -2101,6 +2230,7 @@ export class BodyRenderer {
         body.velocity.z * body.velocity.z;
       vis.trailLine.visible =
         showTrails &&
+        !this.stargazeMode &&
         body.category !== 'spacecraft' &&
         body.trail.length > 1 &&
         !body.isLensSource &&

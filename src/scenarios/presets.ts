@@ -18,6 +18,7 @@ import {
   schwarzschildRadius,
 } from '../physics/constants';
 import { computeCircularOrbitVelocity } from '../physics/integrator';
+import { applyEphemerisToBodies, dateToJulianDate } from '../physics/ephemeris';
 import { nextBodyId } from '../physics/SimulationEngine';
 import {
   CelestialBody,
@@ -351,6 +352,341 @@ function createSolarSystem(): CelestialBody[] {
   );
 
   return centerMomentum([sun, mercury, venus, earth, moon, mars, jupiter, saturn, uranus, neptune]);
+}
+
+function createLiveObservatory(): CelestialBody[] {
+  const zeroPos = () => ({ x: 0, y: 0, z: 0 });
+  const makeObsBody = (
+    partial: Omit<
+      CelestialBody,
+      'id' | 'position' | 'velocity' | 'acceleration' | 'rotationAngle' | 'trail' | 'alive' | 'seed'
+    > & { ephemerisKey: string; seed?: number }
+  ): CelestialBody => ({
+    ...partial,
+    id: nextBodyId(partial.ephemerisKey),
+    position: zeroPos(),
+    velocity: zeroPos(),
+    acceleration: zeroPos(),
+    rotationAngle: 0,
+    seed: partial.seed ?? 42,
+    trail: [],
+    alive: true,
+  });
+
+  const sun = makeObsBody({
+    name: '太阳',
+    ephemerisKey: 'sun',
+    category: 'star',
+    mass: M_SUN,
+    radius: R_SUN,
+    temperature: 5778,
+    luminosity: L_SUN,
+    albedo: 0,
+    greenhouse: 0,
+    waterFraction: 0,
+    atmosphereDensity: 0,
+    impactHeat: 0,
+    rotationPeriod: 25.4 * DAY,
+    axialTilt: (7.25 * Math.PI) / 180,
+    color: '#fff1c4',
+    secondaryColor: '#ff9d2e',
+    atmosphereColor: '#ffbe44',
+    seed: 12.34,
+  });
+
+  const mercury = makeObsBody({
+    name: '水星',
+    ephemerisKey: 'mercury',
+    category: 'rocky',
+    mass: 3.3011e23,
+    radius: 2.4397e6,
+    temperature: 440,
+    luminosity: 0,
+    albedo: 0.088,
+    greenhouse: 0,
+    waterFraction: 0,
+    atmosphereDensity: 0,
+    impactHeat: 0,
+    rotationPeriod: 58.65 * DAY,
+    axialTilt: 0.0005,
+    color: '#9b958e',
+    secondaryColor: '#69625b',
+    atmosphereColor: '#000000',
+    parentId: sun.id,
+    seed: 18.2,
+  });
+
+  const venus = makeObsBody({
+    name: '金星',
+    ephemerisKey: 'venus',
+    category: 'rocky',
+    mass: 4.8675e24,
+    radius: 6.0518e6,
+    temperature: 737,
+    luminosity: 0,
+    albedo: 0.76,
+    greenhouse: 2.2,
+    waterFraction: 0,
+    atmosphereDensity: 1.8,
+    impactHeat: 0,
+    rotationPeriod: -243 * DAY,
+    axialTilt: (177.3 * Math.PI) / 180,
+    color: '#e5be75',
+    secondaryColor: '#c99044',
+    atmosphereColor: '#f5d28c',
+    parentId: sun.id,
+    seed: 24.5,
+  });
+
+  const earth = makeObsBody({
+    name: '地球',
+    ephemerisKey: 'earth',
+    category: 'rocky',
+    mass: M_EARTH,
+    radius: R_EARTH,
+    temperature: 288,
+    luminosity: 0,
+    albedo: 0.306,
+    greenhouse: 0.38,
+    waterFraction: 0.71,
+    atmosphereDensity: 1.0,
+    auroraIntensity: 0.55,
+    impactHeat: 0,
+    rotationPeriod: 86164.09,
+    axialTilt: (23.439 * Math.PI) / 180,
+    color: '#1e6ec7',
+    secondaryColor: '#3f9656',
+    atmosphereColor: '#60b8ff',
+    parentId: sun.id,
+    seed: 7.77,
+  });
+
+  const moon = makeObsBody({
+    name: '月球',
+    ephemerisKey: 'moon',
+    category: 'moon',
+    mass: M_MOON,
+    radius: R_MOON,
+    temperature: 220,
+    luminosity: 0,
+    albedo: 0.12,
+    greenhouse: 0,
+    waterFraction: 0,
+    atmosphereDensity: 0,
+    impactHeat: 0,
+    rotationPeriod: 27.32 * DAY,
+    axialTilt: (6.68 * Math.PI) / 180,
+    color: '#b0b3b8',
+    secondaryColor: '#72757c',
+    atmosphereColor: '#000000',
+    parentId: earth.id,
+    seed: 33.1,
+  });
+
+  const mars = makeObsBody({
+    name: '火星',
+    ephemerisKey: 'mars',
+    category: 'rocky',
+    mass: 6.4171e23,
+    radius: 3.3895e6,
+    temperature: 210,
+    luminosity: 0,
+    albedo: 0.25,
+    greenhouse: 0.05,
+    waterFraction: 0.02,
+    atmosphereDensity: 0.18,
+    impactHeat: 0,
+    rotationPeriod: 24.62 * HOUR,
+    axialTilt: (25.19 * Math.PI) / 180,
+    color: '#c75a36',
+    secondaryColor: '#8d361d',
+    atmosphereColor: '#e08963',
+    parentId: sun.id,
+    seed: 51.3,
+  });
+
+  const jupiter = makeObsBody({
+    name: '木星',
+    ephemerisKey: 'jupiter',
+    category: 'gas_giant',
+    mass: M_JUPITER,
+    radius: R_JUPITER,
+    temperature: 165,
+    luminosity: 0,
+    albedo: 0.503,
+    greenhouse: 0.2,
+    waterFraction: 0,
+    atmosphereDensity: 1.4,
+    impactHeat: 0,
+    rotationPeriod: 9.93 * HOUR,
+    axialTilt: (3.13 * Math.PI) / 180,
+    color: '#d9a774',
+    secondaryColor: '#9c5a37',
+    atmosphereColor: '#f0cca0',
+    parentId: sun.id,
+    seed: 64.9,
+  });
+
+  const saturn = makeObsBody({
+    name: '土星',
+    ephemerisKey: 'saturn',
+    category: 'gas_giant',
+    mass: M_SATURN,
+    radius: R_SATURN,
+    temperature: 134,
+    luminosity: 0,
+    albedo: 0.342,
+    greenhouse: 0.15,
+    waterFraction: 0,
+    atmosphereDensity: 1.2,
+    impactHeat: 0,
+    rotationPeriod: 10.7 * HOUR,
+    axialTilt: (26.73 * Math.PI) / 180,
+    color: '#e6cf9b',
+    secondaryColor: '#b3955d',
+    atmosphereColor: '#f3dfb4',
+    hasRings: true,
+    ringInner: 1.28,
+    ringOuter: 2.35,
+    ringColor: '#dfd0ad',
+    parentId: sun.id,
+    seed: 78.4,
+  });
+
+  const uranus = makeObsBody({
+    name: '天王星',
+    ephemerisKey: 'uranus',
+    category: 'ice_giant',
+    mass: 8.681e25,
+    radius: 2.5362e7,
+    temperature: 76,
+    luminosity: 0,
+    albedo: 0.3,
+    greenhouse: 0.1,
+    waterFraction: 0,
+    atmosphereDensity: 1.1,
+    impactHeat: 0,
+    rotationPeriod: -17.24 * HOUR,
+    axialTilt: (97.77 * Math.PI) / 180,
+    color: '#88d8e3',
+    secondaryColor: '#5db3c7',
+    atmosphereColor: '#a6ecf5',
+    hasRings: true,
+    ringInner: 1.6,
+    ringOuter: 1.95,
+    ringColor: '#7cb5bf',
+    parentId: sun.id,
+    seed: 91.2,
+  });
+
+  const neptune = makeObsBody({
+    name: '海王星',
+    ephemerisKey: 'neptune',
+    category: 'ice_giant',
+    mass: 1.02413e26,
+    radius: 2.4622e7,
+    temperature: 72,
+    luminosity: 0,
+    albedo: 0.29,
+    greenhouse: 0.1,
+    waterFraction: 0,
+    atmosphereDensity: 1.1,
+    impactHeat: 0,
+    rotationPeriod: 16.11 * HOUR,
+    axialTilt: (28.32 * Math.PI) / 180,
+    color: '#3f6be8',
+    secondaryColor: '#2445ad',
+    atmosphereColor: '#6699ff',
+    parentId: sun.id,
+    seed: 103.6,
+  });
+
+  const pluto = makeObsBody({
+    name: '冥王星',
+    ephemerisKey: 'pluto',
+    category: 'moon',
+    mass: 1.303e22,
+    radius: 1.1883e6,
+    temperature: 44,
+    luminosity: 0,
+    albedo: 0.58,
+    greenhouse: 0,
+    waterFraction: 0,
+    atmosphereDensity: 0.02,
+    impactHeat: 0,
+    rotationPeriod: -6.39 * DAY,
+    axialTilt: (122.5 * Math.PI) / 180,
+    color: '#d4beaa',
+    secondaryColor: '#7f6250',
+    atmosphereColor: '#a9c7e6',
+    parentId: sun.id,
+    seed: 118.4,
+  });
+
+  const halley = makeObsBody({
+    name: '1P/哈雷彗星',
+    ephemerisKey: 'halley',
+    category: 'comet',
+    mass: 2.2e14,
+    radius: 5.5e5,
+    temperature: 170,
+    luminosity: 0,
+    albedo: 0.05,
+    greenhouse: 0,
+    waterFraction: 0.35,
+    atmosphereDensity: 0.08,
+    impactHeat: 0,
+    rotationPeriod: 52.8 * HOUR,
+    axialTilt: 0.4,
+    color: '#9ad8ff',
+    secondaryColor: '#58b4e8',
+    atmosphereColor: '#7fe2ff',
+    parentId: sun.id,
+    seed: 141.7,
+  });
+
+  const apophis = makeObsBody({
+    name: '99942 阿波菲斯',
+    ephemerisKey: 'apophis',
+    category: 'asteroid',
+    mass: 6.1e10,
+    radius: 1.85e5,
+    temperature: 270,
+    luminosity: 0,
+    albedo: 0.23,
+    greenhouse: 0,
+    waterFraction: 0,
+    atmosphereDensity: 0,
+    impactHeat: 0,
+    rotationPeriod: 30.56 * HOUR,
+    axialTilt: 0.2,
+    color: '#c9a67d',
+    secondaryColor: '#86674a',
+    atmosphereColor: '#000000',
+    parentId: sun.id,
+    seed: 202.9,
+  });
+
+  const list = [
+    sun,
+    mercury,
+    venus,
+    earth,
+    moon,
+    mars,
+    jupiter,
+    saturn,
+    uranus,
+    neptune,
+    pluto,
+    halley,
+    apophis,
+  ];
+  applyEphemerisToBodies(list, dateToJulianDate(new Date()));
+  for (const b of list) {
+    b.trail = [{ ...b.position }];
+  }
+  return list;
 }
 
 function createThreeBody(): CelestialBody[] {
@@ -2549,6 +2885,18 @@ export const SCENARIOS: ScenarioDefinition[] = [
     defaultFocusBodyName: '地球',
     defaultCameraAngles: { azimuthDeg: 18, elevationDeg: 14 },
     createBodies: createLiveEarthTheater,
+  },
+  {
+    id: 'live_observatory',
+    name: '🔭 实时太阳系观测台（星历·地面观星）',
+    description:
+      '基于 JPL J2000 真实天文星历（1800–2200）实时还原此刻太阳系排布与 2026 西班牙日全食、2029 阿波菲斯掠地等天象；支持随时降落地球任意点抬头观星（4259 颗真实恒星、88 星座与 110 梅西耶天体），并可一键接管为 N 体物理沙盒。',
+    defaultTimeScale: 1,
+    defaultCameraDistanceAU: 2.8,
+    defaultFocusBodyName: '太阳',
+    defaultCameraAngles: { azimuthDeg: 32, elevationDeg: 54 },
+    defaultScaleMode: 'playable',
+    createBodies: createLiveObservatory,
   },
   {
     id: 'apollo_lunar',

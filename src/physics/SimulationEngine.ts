@@ -14,6 +14,7 @@ import {
   Vec3,
 } from '../types/cosmos';
 import { AU, DAY, G, M_SUN, schwarzschildRadius } from './constants';
+import { applyEphemerisToBodies, clampJd, dateToJulianDate } from './ephemeris';
 import { DebrisSystem } from './debrisSystem';
 import { GalaxySystem } from './galaxySystem';
 import { computeAccelerations, findDominantBody, verletSubStep } from './integrator';
@@ -52,6 +53,8 @@ export class SimulationEngine {
   public tidalStreams: TidalStreamLink[] = [];
   public maneuverNodes: ManeuverNode[] = [];
   public activeMission: MissionState | null = null;
+  public ephemerisLocked = false;
+  public ephemerisJd = dateToJulianDate(new Date());
   public soiWarp: {
     spacecraftId: string;
     targetId: string;
@@ -77,6 +80,8 @@ export class SimulationEngine {
     this.simTime = initialSimTime;
     this.timeScale = defaultTimeScale;
     this.paused = false;
+    this.ephemerisLocked = false;
+    this.ephemerisJd = dateToJulianDate(new Date());
     this.recentCollisions = [];
     this.cmeWaves = [];
     this.tidalStreams = [];
@@ -87,6 +92,32 @@ export class SimulationEngine {
     this.lastMinTau = computeAccelerations(this.bodies);
     // Compute initial equilibrium temperatures & habitability immediately
     stepThermodynamics(this.bodies, 0, false);
+  }
+
+  public enableEphemerisLock(jd: number): void {
+    this.ephemerisLocked = true;
+    this.ephemerisJd = clampJd(jd);
+    applyEphemerisToBodies(this.bodies, this.ephemerisJd);
+    this.clearTrails();
+    this.lastMinTau = computeAccelerations(this.bodies);
+    stepThermodynamics(this.bodies, 0, false);
+  }
+
+  public setEphemerisJd(jd: number, clearTrails = true): void {
+    this.ephemerisJd = clampJd(jd);
+    applyEphemerisToBodies(this.bodies, this.ephemerisJd);
+    if (clearTrails) {
+      this.clearTrails();
+    }
+    this.lastMinTau = computeAccelerations(this.bodies);
+    stepThermodynamics(this.bodies, 0, false);
+  }
+
+  public releaseEphemerisToNBody(): void {
+    if (!this.ephemerisLocked) return;
+    // Instantaneous orbital positions & velocities are already synced in bodies[]!
+    this.ephemerisLocked = false;
+    this.lastMinTau = computeAccelerations(this.bodies);
   }
 
   public addBody(body: CelestialBody): CelestialBody {
@@ -333,6 +364,34 @@ export class SimulationEngine {
     const clampedReal = Math.min(dtRealSeconds, 0.05);
     this.adjustWarpBeforeStep(clampedReal);
     const totalSimDt = clampedReal * this.timeScale;
+
+    if (this.ephemerisLocked) {
+      if (Math.abs(totalSimDt) > 1e-6) {
+        const prevJd = this.ephemerisJd;
+        this.ephemerisJd = clampJd(this.ephemerisJd + totalSimDt / DAY);
+        const actualDt = (this.ephemerisJd - prevJd) * DAY;
+        applyEphemerisToBodies(this.bodies, this.ephemerisJd);
+        this.simTime += actualDt;
+        stepThermodynamics(this.bodies, Math.abs(actualDt), this.autoThermo);
+
+        this.trailAccumulator += clampedReal;
+        if (this.trailAccumulator >= 0.032) {
+          this.trailAccumulator = 0;
+          for (const b of this.bodies) {
+            if (!b.alive) continue;
+            const last = b.trail[b.trail.length - 1];
+            if (!last || distVec3(last, b.position) > Math.max(b.radius * 0.5, AU * 0.0005)) {
+              b.trail.push(cloneVec3(b.position));
+              if (b.trail.length > MAX_TRAIL_POINTS) {
+                b.trail.shift();
+              }
+            }
+          }
+        }
+      }
+      return events;
+    }
+
     if (totalSimDt <= 0) return events;
 
     const hasSpacecraft = this.bodies.some((b) => b.alive && b.category === 'spacecraft');

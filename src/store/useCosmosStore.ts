@@ -9,6 +9,28 @@ import {
 } from '../physics/constants';
 import { computeCircularOrbitVelocity, findDominantBody } from '../physics/integrator';
 import {
+  OBSERVATORY_BOOKMARKS,
+  OBSERVATORY_LOCATIONS,
+} from '../data/skyCatalog';
+import {
+  computeNeoGeocentricState,
+  CURATED_FALLBACK_NEOS,
+  fetchLiveNeoCloseApproaches,
+} from '../services/neoService';
+import {
+  computeAuroraIntensityFromWeather,
+  DEFAULT_SOLAR_WEATHER,
+  fetchLiveSolarWeather,
+  loadSdoSunTexture,
+} from '../services/spaceWeatherService';
+import {
+  clampJd,
+  computeObserverSurfacePosMeters,
+  dateToJulianDate,
+  equatorialToWorldUnit,
+  julianDateToDate,
+} from '../physics/ephemeris';
+import {
   computeBurnDuration,
   computeRemainingDv,
   computeTransferReferenceNode,
@@ -90,12 +112,20 @@ import {
   ManualThrustAxis,
   MissionState,
   NebulaSpectrumMode,
+  NeoRadarState,
+  ObservatorySkySettings,
+  ObservatoryTab,
+  ObservatoryTelemetry,
   OrbitForecastSummary,
   OrbitMarkerScreen,
   ReferenceFrameMode,
   ScaleMode,
   ScenarioDefinition,
   ScreenLabel,
+  SdoChannel,
+  SkyScreenLabel,
+  SkyTargetOption,
+  SolarWeatherTelemetry,
   SpacecraftHudTelemetry,
   SupernovaEvent,
   TidalDisruptionEvent,
@@ -171,6 +201,17 @@ interface CosmosState {
   orbitMarkers: OrbitMarkerScreen[];
   activeMission: MissionState | null;
   soiWarpActive: boolean;
+
+  // Live Cosmic Observatory & Ground Stargazing state
+  observatoryActive: boolean;
+  observatoryPanelOpen: boolean;
+  observatoryTab: ObservatoryTab;
+  observatorySkySettings: ObservatorySkySettings;
+  observatoryTelemetry: ObservatoryTelemetry | null;
+  skyLabels: SkyScreenLabel[];
+  radarLabels: SkyScreenLabel[];
+  neoRadar: NeoRadarState;
+  solarWeather: SolarWeatherTelemetry;
 
   bodies: BodySnapshot[];
   screenLabels: ScreenLabel[];
@@ -367,11 +408,42 @@ interface CosmosState {
   pushKilonovaToast: (event: KilonovaEvent) => void;
   pushCmeImpactToast: (event: CmeImpactEvent) => void;
   showToast: (msg: string) => void;
+
+  // Live Cosmic Observatory actions
+  setObservatoryPanelOpen: (open: boolean) => void;
+  setObservatoryTab: (tab: ObservatoryTab) => void;
+  setObservatoryDateUtc: (utcMs: number) => void;
+  jumpToObservatoryBookmark: (bookmarkId: string) => void;
+  releaseObservatoryToNBody: () => void;
+  relockObservatoryEphemeris: () => void;
+  enterStargazeView: (lat?: number, lon?: number, label?: string) => void;
+  selectObservatoryLocation: (locationId: string) => void;
+  setCustomObservatoryCoords: (lat: number, lon: number, label?: string) => void;
+  updateObservatorySkySettings: (patch: Partial<ObservatorySkySettings>) => void;
+  toggleEarthPickToLand: () => void;
+  handleObservatoryEarthPicked: (lat: number, lon: number) => void;
+  slewToSkyTarget: (target: SkyTargetOption) => void;
+  openGroundAstroPhoto: () => void;
+  requestBrowserGeolocation: () => void;
+  setObservatoryTelemetry: (telemetry: ObservatoryTelemetry) => void;
+  setSkyLabels: (labels: SkyScreenLabel[]) => void;
+  setRadarLabels: (labels: SkyScreenLabel[]) => void;
+  refreshNeoRadar: (force?: boolean) => Promise<void>;
+  selectNeoAndOpenRadar: (des: string) => void;
+  jumpToNeoPerigee: (des: string, offsetHours?: number) => void;
+  exitNeoRadar: () => void;
+  spawnNeoIntoNBody: (des: string) => void;
+  refreshSolarWeather: (force?: boolean) => Promise<void>;
+  setSdoChannel: (channel: SdoChannel) => void;
+  setSdo3dSunEnabled: (enabled: boolean) => Promise<void>;
+  focusObservatorySun: () => void;
+  triggerLiveSolarStorm: () => void;
 }
 
 let toastTimer: number | null = null;
 let liveEarthRefreshSeq = 0;
 let liveEarthProbeSeq = 0;
+let sdoSunTexSeq = 0;
 let liveEarthAutoRefreshTimer: number | null = null;
 
 function syncLiveEarthAutoRefreshTimer(active: boolean, onTick: () => void) {
@@ -474,6 +546,32 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
   activeMission: null,
   soiWarpActive: false,
 
+  observatoryActive: false,
+  observatoryPanelOpen: true,
+  observatoryTab: 'ephemeris',
+  observatorySkySettings: {
+    showAtmosphere: true,
+    showConstellations: true,
+    showStarLabels: true,
+    showMessier: true,
+    showHorizonGrid: true,
+    showEquatorialGrid: false,
+    showEcliptic: true,
+    bortleScale: 1,
+  },
+  observatoryTelemetry: null,
+  skyLabels: [],
+  radarLabels: [],
+  neoRadar: {
+    loading: false,
+    source: 'idle',
+    lastUpdatedIso: null,
+    items: CURATED_FALLBACK_NEOS,
+    selectedDes: CURATED_FALLBACK_NEOS[0].des,
+    radarActive: false,
+  },
+  solarWeather: { ...DEFAULT_SOLAR_WEATHER },
+
   bodies: [],
   screenLabels: [],
   selectedBodyId: null,
@@ -563,12 +661,27 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
 
     const prevLiveConfig = get().liveEarthConfig;
     const isLiveEarthPreset = scenario.id === 'live_earth';
+    const isObservatoryPreset = scenario.id === 'live_observatory';
     const nextLiveConfig: LiveEarthVisualConfig = {
       ...prevLiveConfig,
       active: isLiveEarthPreset,
     };
     sceneManager.setLiveEarthConfig(nextLiveConfig);
     sceneManager.setEarthProbeCoords(null);
+    sdoSunTexSeq++;
+    sceneManager.setLiveSdoSun(null, '0171', false);
+
+    if (isObservatoryPreset) {
+      const nowJd = dateToJulianDate(new Date());
+      engine.enableEphemerisLock(nowJd);
+      sceneManager.setObservatorySkySettings(get().observatorySkySettings);
+      sceneManager.setNeoRadarState(false, null);
+      sceneManager.setObservatoryActive(true);
+    } else {
+      sceneManager.setNeoRadarState(false, null);
+      sceneManager.setSolarActivityBoost(0);
+      sceneManager.setObservatoryActive(false);
+    }
 
     set({
       scenarioId: scenario.id,
@@ -583,6 +696,19 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
       cameraMode: 'orbit',
       cameraTargetName: null,
       spawnActive: false,
+      observatoryActive: isObservatoryPreset,
+      observatoryPanelOpen: isObservatoryPreset ? true : get().observatoryPanelOpen,
+      skyLabels: [],
+      radarLabels: [],
+      neoRadar: {
+        ...get().neoRadar,
+        radarActive: false,
+      },
+      solarWeather: {
+        ...get().solarWeather,
+        sdo3dEnabled: false,
+        sdo3dLoading: false,
+      },
       directorKeyframes: [],
       directorTimeSec: 0,
       directorTotalSec: 0,
@@ -625,6 +751,10 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
     });
     if (isLiveEarthPreset) {
       void get().refreshLiveEarthData(false);
+    }
+    if (isObservatoryPreset) {
+      void get().refreshNeoRadar(false);
+      void get().refreshSolarWeather(false);
     }
     get().showToast(`已载入预设：${scenario.name}`);
   },
@@ -2292,5 +2422,595 @@ export const useCosmosStore = create<CosmosState>((set, get) => ({
       set({ toast: null });
       toastTimer = null;
     }, 3800);
+  },
+
+  setObservatoryPanelOpen: (open) => set({ observatoryPanelOpen: open }),
+
+  setObservatoryTab: (tab) => set({ observatoryTab: tab }),
+
+  setObservatoryDateUtc: (utcMs) => {
+    const { engine, sceneManager } = get();
+    if (!engine || !sceneManager || !Number.isFinite(utcMs)) return;
+    const jd = clampJd(dateToJulianDate(new Date(utcMs)));
+    engine.enableEphemerisLock(jd);
+    sceneManager.emitObservatoryTelemetryNow();
+    set({ bodies: engine.getBodySnapshots() });
+  },
+
+  jumpToObservatoryBookmark: (bookmarkId) => {
+    const { engine, sceneManager, cameraMode } = get();
+    if (!engine || !sceneManager) return;
+    const bm = OBSERVATORY_BOOKMARKS.find((b) => b.id === bookmarkId);
+    if (!bm) return;
+
+    const targetDate = bm.utcIso === 'now' ? new Date() : new Date(bm.utcIso);
+    const jd = clampJd(dateToJulianDate(targetDate));
+    engine.enableEphemerisLock(jd);
+
+    if (bm.recommendedLocationId) {
+      const loc = OBSERVATORY_LOCATIONS.find((l) => l.id === bm.recommendedLocationId);
+      if (loc) {
+        sceneManager.setStargazeLocation(loc.lat, loc.lon, loc.name);
+        get().updateObservatorySkySettings({ bortleScale: loc.defaultBortle });
+      }
+    }
+
+    sceneManager.emitObservatoryTelemetryNow();
+    set({ bodies: engine.getBodySnapshots() });
+
+    if (cameraMode === 'stargaze' && bm.recommendedGoToQuery) {
+      const targetBody = engine.bodies.find(
+        (b) => b.alive && b.name.includes(bm.recommendedGoToQuery!)
+      );
+      if (targetBody) {
+        get().slewToSkyTarget({
+          id: targetBody.id,
+          kind: 'planet',
+          label: targetBody.name,
+          subtitle: '太阳系天体',
+          bodyId: targetBody.id,
+        });
+      }
+    } else if (cameraMode !== 'stargaze' && bm.recommendedFocusBody) {
+      const body = engine.bodies.find(
+        (b) => b.alive && b.name.includes(bm.recommendedFocusBody!)
+      );
+      if (body) {
+        sceneManager.selectedBodyId = body.id;
+        sceneManager.focusOnBody(body.id, true);
+        set({ selectedBodyId: body.id, focusBodyId: body.id });
+      }
+    }
+
+    get().showToast(`🕰️ 已跳转天象：${bm.title}`);
+  },
+
+  releaseObservatoryToNBody: () => {
+    const { engine, sceneManager, cameraMode } = get();
+    if (!engine || !sceneManager) return;
+    if (cameraMode === 'stargaze') {
+      sceneManager.exitSpecialCameraMode(true);
+    }
+    engine.releaseEphemerisToNBody();
+    if (engine.timeScale === 1) {
+      engine.timeScale = 1 * DAY;
+      set({ timeScale: 1 * DAY });
+    }
+    sceneManager.emitObservatoryTelemetryNow();
+    get().showToast('⚛️ 已接管为 N 体物理沙盒：可自由投放天体、调整质量或发射飞行器');
+  },
+
+  relockObservatoryEphemeris: () => {
+    const { engine, sceneManager } = get();
+    if (!engine || !sceneManager) return;
+    engine.enableEphemerisLock(engine.ephemerisJd);
+    sceneManager.emitObservatoryTelemetryNow();
+    set({ bodies: engine.getBodySnapshots() });
+    get().showToast('🔭 已重新锁定至 JPL J2000 解析星历（精确同步历史与未来时刻）');
+  },
+
+  enterStargazeView: (lat, lon, label) => {
+    const { sceneManager, engine } = get();
+    if (!sceneManager || !engine) return;
+    if (!engine.ephemerisLocked) {
+      engine.enableEphemerisLock(engine.ephemerisJd);
+    }
+    const ok = sceneManager.enterStargazeMode(lat, lon, label);
+    if (ok) {
+      set({ observatoryTab: 'stargaze' });
+      const info = label ?? get().observatoryTelemetry?.locationName ?? '青海冷湖天文台';
+      get().showToast(`🔭 已降落地面观星台：${info}（拖拽环顾天穹，滚轮缩放，T 键切入天文摄影）`);
+    }
+  },
+
+  selectObservatoryLocation: (locationId) => {
+    const loc = OBSERVATORY_LOCATIONS.find((l) => l.id === locationId);
+    if (!loc) return;
+    const { sceneManager } = get();
+    if (!sceneManager) return;
+    sceneManager.setStargazeLocation(loc.lat, loc.lon, loc.name);
+    get().updateObservatorySkySettings({ bortleScale: loc.defaultBortle });
+    get().showToast(`📍 观测点已切换：${loc.name}（Bortle ${loc.defaultBortle} 级暗夜）`);
+  },
+
+  setCustomObservatoryCoords: (lat, lon, label) => {
+    const clampedLat = Math.max(-89.9, Math.min(89.9, lat));
+    const clampedLon = Math.max(-180, Math.min(180, lon));
+    const finalLabel =
+      label ??
+      `自定义坐标 (${Math.abs(clampedLat).toFixed(2)}°${clampedLat >= 0 ? 'N' : 'S'}, ${Math.abs(clampedLon).toFixed(2)}°${clampedLon >= 0 ? 'E' : 'W'})`;
+    get().sceneManager?.setStargazeLocation(clampedLat, clampedLon, finalLabel);
+    get().showToast(`📍 观测坐标已设为：${finalLabel}`);
+  },
+
+  updateObservatorySkySettings: (patch) => {
+    const next = { ...get().observatorySkySettings, ...patch };
+    get().sceneManager?.setObservatorySkySettings(next);
+    set({ observatorySkySettings: next });
+  },
+
+  toggleEarthPickToLand: () => {
+    const { sceneManager, observatoryTelemetry, cameraMode } = get();
+    if (!sceneManager) return;
+    if (cameraMode === 'stargaze') {
+      sceneManager.exitSpecialCameraMode(true);
+    }
+    const next = !(observatoryTelemetry?.earthPickToLand ?? false);
+    if (next) {
+      const earth = get().engine?.bodies.find(
+        (b) => b.alive && (b.ephemerisKey === 'earth' || b.name.includes('地球'))
+      );
+      if (earth) {
+        sceneManager.selectedBodyId = earth.id;
+        sceneManager.focusOnBody(earth.id, true);
+      }
+    }
+    sceneManager.setEarthPickToLand(next);
+    if (next) {
+      get().showToast('🌍 请直接在 3D 地球表面点击任意位置降落观星');
+    }
+  },
+
+  handleObservatoryEarthPicked: (lat, lon) => {
+    const label = `地球点选 (${Math.abs(lat).toFixed(1)}°${lat >= 0 ? 'N' : 'S'}, ${Math.abs(lon).toFixed(1)}°${lon >= 0 ? 'E' : 'W'})`;
+    get().enterStargazeView(lat, lon, label);
+  },
+
+  slewToSkyTarget: (target) => {
+    const { sceneManager, engine, cameraMode, observatoryTelemetry } = get();
+    if (!sceneManager || !engine) return;
+    if (cameraMode !== 'stargaze') {
+      get().enterStargazeView();
+    }
+    let dirWorld = { x: 0, y: 1, z: 0 };
+    if (target.kind === 'planet' && target.bodyId) {
+      const b = engine.getBody(target.bodyId);
+      const earth = engine.bodies.find(
+        (e) => e.alive && (e.ephemerisKey === 'earth' || e.name.includes('地球'))
+      );
+      if (!b || !earth) return;
+      const obsMeters = observatoryTelemetry
+        ? computeObserverSurfacePosMeters(
+            earth.position,
+            observatoryTelemetry.latDeg,
+            observatoryTelemetry.lonDeg,
+            engine.ephemerisJd
+          )
+        : earth.position;
+      const dx = b.position.x - obsMeters.x;
+      const dy = b.position.y - obsMeters.y;
+      const dz = b.position.z - obsMeters.z;
+      const len = Math.hypot(dx, dy, dz) || 1;
+      dirWorld = { x: dx / len, y: dy / len, z: dz / len };
+    } else if (target.raDeg !== undefined && target.decDeg !== undefined) {
+      dirWorld = equatorialToWorldUnit(target.raDeg, target.decDeg);
+    }
+
+    const res = sceneManager.slewStargazeToWorldDir(dirWorld);
+    if (res.aboveHorizon) {
+      get().showToast(`🔭 赤道仪 GoTo 已锁定：${target.label}（高度角 ${res.altDeg.toFixed(1)}°）`);
+    } else {
+      get().showToast(
+        `⚠️ ${target.label} 当前位于地平线下（高度 ${res.altDeg.toFixed(1)}°），已转向目标方位 ${res.azDeg.toFixed(0)}°`
+      );
+    }
+    if (observatoryTelemetry) {
+      sceneManager.emitObservatoryTelemetryNow();
+    }
+  },
+
+  openGroundAstroPhoto: () => {
+    const { cameraMode, sceneManager, observatorySkySettings } = get();
+    if (!sceneManager) return;
+    if (cameraMode !== 'stargaze') {
+      get().enterStargazeView();
+    }
+    const nextAstro = {
+      ...get().astroSettings,
+      bortle: observatorySkySettings.bortleScale,
+    };
+    sceneManager.setAstroPhotoActive(true, nextAstro);
+    set({ astroPhotoActive: true, astroSettings: nextAstro });
+    get().showToast('📷 已切入地面实景天文摄影（长曝堆栈自动启动赤道仪恒星跟踪）');
+  },
+
+  requestBrowserGeolocation: () => {
+    if (!navigator.geolocation) {
+      get().showToast('⚠️ 当前浏览器不支持地理定位，请直接选择观测站或输入经纬度');
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const lat = Number(pos.coords.latitude.toFixed(3));
+        const lon = Number(pos.coords.longitude.toFixed(3));
+        get().enterStargazeView(
+          lat,
+          lon,
+          `当前位置 (${Math.abs(lat).toFixed(2)}°${lat >= 0 ? 'N' : 'S'}, ${Math.abs(lon).toFixed(2)}°${lon >= 0 ? 'E' : 'W'})`
+        );
+      },
+      () => {
+        get().showToast('⚠️ 未获取定位权限，已保持当前观测点坐标');
+      },
+      { timeout: 6000 }
+    );
+  },
+
+  setObservatoryTelemetry: (telemetry) => set({ observatoryTelemetry: telemetry }),
+
+  setSkyLabels: (labels) => set({ skyLabels: labels }),
+
+  setRadarLabels: (labels) => set({ radarLabels: labels }),
+
+  refreshNeoRadar: async (force = false) => {
+    set((s) => ({ neoRadar: { ...s.neoRadar, loading: true } }));
+    const res = await fetchLiveNeoCloseApproaches(force);
+    const curSelected = get().neoRadar.selectedDes;
+    const stillExists = res.items.some((x) => x.des === curSelected);
+    const nextSelected = stillExists ? curSelected : res.items[0]?.des ?? null;
+    const nextTarget = res.items.find((x) => x.des === nextSelected) ?? null;
+
+    set((s) => {
+      if (s.observatoryActive && s.neoRadar.radarActive) {
+        s.sceneManager?.setNeoRadarState(true, nextTarget);
+      }
+      return {
+        neoRadar: {
+          ...s.neoRadar,
+          loading: false,
+          source: res.source,
+          lastUpdatedIso: res.fetchedAtIso,
+          items: res.items,
+          selectedDes: nextSelected,
+        },
+      };
+    });
+  },
+
+  selectNeoAndOpenRadar: (des) => {
+    const { engine, sceneManager, neoRadar } = get();
+    if (!engine || !sceneManager) return;
+    const neo = neoRadar.items.find((x) => x.des === des);
+    if (!neo) return;
+
+    // Jump smoothly right near close approach so the flyby inside GEO/1 LD is immediately framed
+    engine.enableEphemerisLock(neo.closeApproachJd);
+    engine.paused = false;
+    engine.timeScale = 600;
+    const ok = sceneManager.enterNeoRadarView(neo);
+    if (!ok) return;
+
+    sceneManager.emitObservatoryTelemetryNow();
+    set({
+      scaleMode: 'real',
+      timeScale: 600,
+      paused: false,
+      observatoryTab: 'neo',
+      bodies: engine.getBodySnapshots(),
+      selectedBodyId: sceneManager.selectedBodyId,
+      focusBodyId: sceneManager.focusBodyId,
+      neoRadar: {
+        ...neoRadar,
+        selectedDes: neo.des,
+        radarActive: true,
+      },
+    });
+    get().showToast(
+      `📡 地月近地雷达已锁定 ${neo.name}（最近距地 ${neo.distLd.toFixed(2)} LD / ${neo.distKm.toLocaleString()} km）`
+    );
+  },
+
+  jumpToNeoPerigee: (des, offsetHours = 0) => {
+    const { engine, sceneManager, neoRadar } = get();
+    if (!engine || !sceneManager) return;
+    const neo = neoRadar.items.find((x) => x.des === des);
+    if (!neo) return;
+    const targetJd = clampJd(neo.closeApproachJd + offsetHours / 24);
+    engine.enableEphemerisLock(targetJd);
+    sceneManager.setNeoRadarState(true, neo);
+    if (!neoRadar.radarActive) {
+      sceneManager.enterNeoRadarView(neo);
+    }
+    sceneManager.emitObservatoryTelemetryNow();
+    set({
+      bodies: engine.getBodySnapshots(),
+      neoRadar: {
+        ...neoRadar,
+        selectedDes: neo.des,
+        radarActive: true,
+      },
+    });
+  },
+
+  exitNeoRadar: () => {
+    const { sceneManager, engine } = get();
+    if (!sceneManager) return;
+    sceneManager.setNeoRadarState(false, null);
+    sceneManager.scaleMode = 'playable';
+    const sun = engine?.bodies.find((b) => b.alive && b.category === 'star') ?? null;
+    sceneManager.frameScenario(2.8, sun?.name, { azimuthDeg: 32, elevationDeg: 54 });
+    set((s) => ({
+      scaleMode: 'playable',
+      radarLabels: [],
+      selectedBodyId: sceneManager.selectedBodyId,
+      focusBodyId: sceneManager.focusBodyId,
+      neoRadar: {
+        ...s.neoRadar,
+        radarActive: false,
+      },
+    }));
+  },
+
+  spawnNeoIntoNBody: (des) => {
+    const { engine, sceneManager, neoRadar } = get();
+    if (!engine || !sceneManager) return;
+    const neo = neoRadar.items.find((x) => x.des === des);
+    const earth = engine.bodies.find(
+      (b) => b.alive && (b.ephemerisKey === 'earth' || b.name.includes('地球'))
+    );
+    if (!neo || !earth) return;
+
+    const stateGeo = computeNeoGeocentricState(neo, engine.ephemerisJd);
+    const worldPos = {
+      x: earth.position.x + stateGeo.posMeters.x,
+      y: earth.position.y + stateGeo.posMeters.y,
+      z: earth.position.z + stateGeo.posMeters.z,
+    };
+    const worldVel = {
+      x: earth.velocity.x + stateGeo.velMS.x,
+      y: earth.velocity.y + stateGeo.velMS.y,
+      z: earth.velocity.z + stateGeo.velMS.z,
+    };
+
+    engine.releaseEphemerisToNBody();
+    const rMeters = Math.max(120, neo.diameterM * 0.5);
+    const massKg = Math.max(1e9, (4 / 3) * Math.PI * Math.pow(rMeters, 3) * 2600);
+    const tpl = SPAWN_TEMPLATES.find((t) => t.category === 'asteroid') ?? SPAWN_TEMPLATES[0];
+    const spawned = engine.spawnFromTemplate(
+      {
+        ...tpl,
+        mass: massKg,
+        radius: Math.max(85_000, rMeters * 400),
+      },
+      worldPos,
+      worldVel,
+      neo.name.split('(')[0].trim()
+    );
+
+    sceneManager.setNeoRadarState(false, null);
+    sceneManager.scaleMode = 'playable';
+    sceneManager.selectedBodyId = spawned.id;
+    sceneManager.focusOnBody(spawned.id, true);
+    engine.paused = false;
+    engine.timeScale = 600;
+    sceneManager.emitObservatoryTelemetryNow();
+
+    set((s) => ({
+      paused: false,
+      scaleMode: 'playable',
+      timeScale: 600,
+      radarLabels: [],
+      bodies: engine.getBodySnapshots(),
+      selectedBodyId: spawned.id,
+      focusBodyId: spawned.id,
+      neoRadar: {
+        ...s.neoRadar,
+        radarActive: false,
+      },
+    }));
+    cosmosAudio.playSpawnPing();
+    get().showToast(`⚛️ 已在近地点投放真实小行星「${spawned.name}」并接管为 N 体物理模拟`);
+  },
+
+  refreshSolarWeather: async (force = false) => {
+    set((s) => ({ solarWeather: { ...s.solarWeather, loading: true } }));
+    const res = await fetchLiveSolarWeather(force);
+    const { engine, sceneManager } = get();
+    const { sdoChannel, sdo3dEnabled, sdo3dLoading } = get().solarWeather;
+    const full: SolarWeatherTelemetry = {
+      ...res,
+      sdoChannel,
+      sdo3dEnabled,
+      sdo3dLoading,
+    };
+
+    if (get().observatoryActive && engine && sceneManager) {
+      const earth = engine.bodies.find(
+        (b) => b.alive && (b.ephemerisKey === 'earth' || b.name.includes('地球'))
+      );
+      if (earth) {
+        earth.auroraIntensity = computeAuroraIntensityFromWeather(res.kpIndex, res.bzNt);
+      }
+      sceneManager.setSolarActivityBoost(res.sunActivityIndex);
+    }
+
+    set({ solarWeather: full });
+
+    if (force && sdo3dEnabled && get().observatoryActive) {
+      const reqId = ++sdoSunTexSeq;
+      void loadSdoSunTexture(sdoChannel, true).then((tex) => {
+        if (
+          reqId !== sdoSunTexSeq ||
+          !get().observatoryActive ||
+          !get().solarWeather.sdo3dEnabled
+        ) {
+          return;
+        }
+        if (tex) {
+          get().sceneManager?.setLiveSdoSun(tex, get().solarWeather.sdoChannel, true);
+        }
+      });
+    }
+  },
+
+  setSdoChannel: (channel) => {
+    set((s) => ({ solarWeather: { ...s.solarWeather, sdoChannel: channel } }));
+    if (get().solarWeather.sdo3dEnabled && get().observatoryActive) {
+      const reqId = ++sdoSunTexSeq;
+      set((s) => ({ solarWeather: { ...s.solarWeather, sdo3dLoading: true } }));
+      void loadSdoSunTexture(channel, false).then((tex) => {
+        if (
+          reqId !== sdoSunTexSeq ||
+          !get().observatoryActive ||
+          !get().solarWeather.sdo3dEnabled
+        ) {
+          return;
+        }
+        const { sceneManager } = get();
+        if (!tex) {
+          sceneManager?.setLiveSdoSun(null, channel, false);
+          set((s) => ({
+            solarWeather: { ...s.solarWeather, sdo3dEnabled: false, sdo3dLoading: false },
+          }));
+          get().showToast('⚠️ NASA SDO 纹理暂不可达，已切回 3D 程序化光球');
+          return;
+        }
+        sceneManager?.setLiveSdoSun(tex, channel, true);
+        set((s) => ({ solarWeather: { ...s.solarWeather, sdo3dLoading: false } }));
+        const chLabel =
+          channel === '0171' ? '171Å 日冕' : channel === '0304' ? '304Å 日珥' : 'HMI 黑子';
+        get().showToast(`🛰️ 3D 太阳已切换 NASA SDO ${chLabel} 实拍波段`);
+      });
+    }
+  },
+
+  setSdo3dSunEnabled: async (enabled) => {
+    if (!get().observatoryActive) {
+      get().sceneManager?.setLiveSdoSun(null, '0171', false);
+      set((s) => ({
+        solarWeather: { ...s.solarWeather, sdo3dEnabled: false, sdo3dLoading: false },
+      }));
+      return;
+    }
+
+    const reqId = ++sdoSunTexSeq;
+    const channel = get().solarWeather.sdoChannel;
+
+    if (!enabled) {
+      get().sceneManager?.setLiveSdoSun(null, channel, false);
+      set((s) => ({
+        solarWeather: { ...s.solarWeather, sdo3dEnabled: false, sdo3dLoading: false },
+      }));
+      get().showToast('☀️ 3D 太阳已切回程序化沸腾光球');
+      return;
+    }
+
+    set((s) => ({ solarWeather: { ...s.solarWeather, sdo3dLoading: true } }));
+    const tex = await loadSdoSunTexture(channel, false);
+    if (reqId !== sdoSunTexSeq || !get().observatoryActive) return;
+
+    const { engine, sceneManager, cameraMode } = get();
+    if (!tex) {
+      sceneManager?.setLiveSdoSun(null, channel, false);
+      set((s) => ({
+        solarWeather: { ...s.solarWeather, sdo3dEnabled: false, sdo3dLoading: false },
+      }));
+      get().showToast('⚠️ NASA SDO 纹理暂不可达，已保持 3D 程序化光球');
+      return;
+    }
+
+    sceneManager?.setLiveSdoSun(tex, channel, true);
+    set((s) => ({
+      solarWeather: { ...s.solarWeather, sdo3dEnabled: true, sdo3dLoading: false },
+    }));
+
+    if (cameraMode === 'orbit' && engine && sceneManager) {
+      const sun = engine.bodies.find((b) => b.alive && b.category === 'star');
+      if (sun) {
+        sceneManager.selectedBodyId = sun.id;
+        sceneManager.scaleMode = 'playable';
+        sceneManager.focusSunEarthFacing(sun.id, true);
+        set({
+          selectedBodyId: sun.id,
+          focusBodyId: sun.id,
+          scaleMode: 'playable',
+        });
+      }
+    }
+
+    const chLabel =
+      channel === '0171' ? '171Å 日冕' : channel === '0304' ? '304Å 日珥' : 'HMI 黑子';
+    get().showToast(`🛰️ 3D 太阳已同步 NASA SDO ${chLabel} 实拍日面`);
+  },
+
+  focusObservatorySun: () => {
+    const { engine, sceneManager, cameraMode } = get();
+    if (!engine || !sceneManager) return;
+    if (cameraMode === 'stargaze') {
+      sceneManager.exitSpecialCameraMode(true);
+    }
+    sceneManager.setNeoRadarState(false, null);
+    sceneManager.scaleMode = 'playable';
+    const sun = engine.bodies.find((b) => b.alive && b.category === 'star');
+    if (sun) {
+      sceneManager.selectedBodyId = sun.id;
+      sceneManager.focusSunEarthFacing(sun.id, false);
+      set((s) => ({
+        scaleMode: 'playable',
+        radarLabels: [],
+        selectedBodyId: sun.id,
+        focusBodyId: sun.id,
+        neoRadar: { ...s.neoRadar, radarActive: false },
+      }));
+      get().showToast('☀️ 已聚焦实时太阳表面与活跃日冕区域');
+    }
+  },
+
+  triggerLiveSolarStorm: () => {
+    const { engine, sceneManager, solarWeather, cameraMode } = get();
+    if (!engine || !sceneManager) return;
+    if (cameraMode === 'stargaze') {
+      sceneManager.exitSpecialCameraMode(true);
+    }
+    if (engine.ephemerisLocked) {
+      engine.releaseEphemerisToNBody();
+    }
+    sceneManager.setNeoRadarState(false, null);
+    sceneManager.scaleMode = 'playable';
+    const sun = engine.bodies.find((b) => b.alive && b.category === 'star');
+    const earth = engine.bodies.find(
+      (b) => b.alive && (b.ephemerisKey === 'earth' || b.name.includes('地球'))
+    );
+    const cme = engine.launchCME(sun?.id, earth?.id, false);
+    if (cme) {
+      cme.intensity = Math.max(0.95, 0.8 + solarWeather.sunActivityIndex * 0.75);
+    }
+    engine.paused = false;
+    engine.timeScale = 0.22 * DAY;
+    sceneManager.frameScenario(1.08, sun?.name, { azimuthDeg: 28, elevationDeg: 32 });
+    sceneManager.emitObservatoryTelemetryNow();
+    cosmosAudio.playCmeLaunch();
+    set((s) => ({
+      paused: false,
+      scaleMode: 'playable',
+      timeScale: 0.22 * DAY,
+      radarLabels: [],
+      selectedBodyId: sceneManager.selectedBodyId,
+      focusBodyId: sceneManager.focusBodyId,
+      neoRadar: { ...s.neoRadar, radarActive: false },
+    }));
+    get().showToast(
+      `⚡ 已按实测 ${solarWeather.flareClass} 耀斑等级定向发射 CME 风暴冲击地球磁层`
+    );
   },
 }));
